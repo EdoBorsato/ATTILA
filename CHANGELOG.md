@@ -10,6 +10,15 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   `dustmaps/` at the repository root as before.
 - Added `envs/`: exports of the conda environments used in
   development.
+- Added `attila.multiwavelength.projection`, the first part of the
+  work across datasets (`PLAN_multiwavelength.md`): the footprints of
+  a catalogue are projected onto the pixel grid of another dataset
+  without resampling any image (`project_segment`,
+  `project_sources`), with the covered fraction of every target pixel
+  and a binary footprint (threshold 0.5 by default).
+  `AstrometricPatch` ties a grid to a reference catalogue (Gaia) with
+  a shift or an affine correction of its pixel coordinates, fitted
+  on stars, on top of its WCS.
 
 ## 0.2.0 (19 November 2026)
 

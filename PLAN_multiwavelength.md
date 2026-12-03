@@ -65,9 +65,11 @@ Consequences for the design:
 - The pixel-scale ratio is about 1.7. Projecting a VST segment onto
   VIRCAM uses `s = ceil(2 * 0.339 / 0.20) = 4` samples per side; the
   other way 2. Small enough that binary footprints stay meaningful.
-- If the astrometry is tied to 2MASS on one side and Gaia on the
-  other, a systematic offset of about 0.1" or more is possible: M0
-  measures it.
+- Every dataset is tied to Gaia. The VIRCAM solution (2MASS) is good
+  over its large field, so it is not solved again: a small correction
+  of its pixel coordinates, fitted on Gaia stars, is applied on top
+  of it (`AstrometricPatch`, §4.2). The model of the correction is a
+  parameter: `'shift'` (default) or `'affine'`.
 - The weight maps must be turned into RMS maps (`1 / sqrt(w)`, up to
   a scale to calibrate on empty sky) before the S/N of the detection
   array has a meaning.
@@ -162,10 +164,22 @@ and from it a binary footprint.
 
 The peak, the centroid and the cell are carried along.
 
-Cost: about `k^2` lookups per pixel of the segment, with numpy, and
-no image is read. A source of 10^4 pixels costs about 4 x 10^4
-lookups, well under a millisecond. The sources of a cell are
-projected together.
+Cost: about `k^2` lookups per source pixel, with numpy, plus a few
+WCS calls per source; no image is read. Measured at M2 (VST 0.20" to
+VIRCAM 0.339", one CPU thread, `s = 4`):
+
+| Footprint (VST pixels) | Time per source |
+| --- | --- |
+| 10^2 | 0.3 ms |
+| 10^3 | 0.5 ms |
+| 10^4 | 5 ms |
+| 10^5 | 35 ms |
+| 10^6 | 0.28 s |
+
+A catalogue of 5000 sources of 100 to 20 000 pixels takes 5.5 s,
+1.1 ms per source. Below about 10^3 pixels the time is set by the WCS
+calls; one affine map per HEALPix cell, shared by its sources, would
+remove most of it if the full mosaic needs it.
 
 Checks that must hold (unit tests):
 
@@ -188,8 +202,12 @@ in the comparison:
 
 - **Relative astrometry.** A systematic offset between the cameras
   (a few tenths of an arcsec is common) shifts every projected
-  footprint. It is measured with Gaia stars per cell and applied as a
-  shift in the affine map.
+  footprint. Each grid can carry an `AstrometricPatch`, an affine
+  correction of its pixel coordinates, `(x', y') = M (x, y) + t`,
+  applied before its WCS. It is fitted on Gaia stars
+  (`AstrometricPatch.fit`, with sigma clipping) as a shift
+  (`'shift'`, default) or a full affine map (`'affine'`), and the map
+  between the grids includes it.
 - **PSF and depth.** The same galaxy has a larger or smaller
   footprint in each dataset. Modes A to C measure exactly this.
 
@@ -310,7 +328,7 @@ affected.
 | --- | --- | --- |
 | M0 | Inventory of the VIRCAM data (§2b): bands, pixel scale, PSF, units, weight maps and their conversion to RMS, how the background was subtracted, coverage of the Hydra fields. Relative astrometry against the VST with Gaia stars. | The overlap, the noise model and the offset are known. |
 | M1 | `Dataset`, detection array per dataset with the kernel in arcsec. VIRCAM detected alone with `detect_in_cells` on the tiling of the VST. | A VIRCAM catalogue whose `cell_id` matches the VST one. |
-| M2 | Projection (4.2) with its unit tests and a timing. | Tests pass; time per source measured. |
+| M2 | Projection (4.2) with its unit tests and a timing; astrometric patch. | **Done 3 December 2026**: `attila/multiwavelength/projection.py`, 13 tests in `tests/test_projection.py`, timing in 4.2. |
 | M3 | Modes A and B, pairing (4.3), forced measurements, their outputs (4.6). | Recovered fraction versus surface brightness on the Hydra overlap. |
 | M4 | Mode C and its outputs. | Catalogue of confirmed footprints, with the classes of the groups. |
 | M5 | Mode D: reference grid and resampling as parameters, nearest by default; both S/N combinations. | Stacked detection, compared with C. |
@@ -365,7 +383,9 @@ Decided on 3 December 2026:
 | --- | --- | --- |
 | 1 | Which NIR data? | VIRCAM; download in progress. Details at M0 (§2b). |
 | 3 | Reference grid for C and D | A parameter of the combination, set in the driver script. Default: the finest grid (VST), with the other datasets resampled by nearest pixel (§4.4 D). |
+| 4 | Threshold of the binary projected footprint | A parameter, default 0.5 of the pixel area. |
 | 5 | What to compare in A and B | Every catalogue output the modes allow (§4.6). |
+| - | Astrometry | Every dataset tied to Gaia, by a correction patch on top of the existing solution (`'shift'` by default, `'affine'` as option), not by solving it again. |
 | 7 | Releases | One release, 0.2.1. |
 | - | PSF matching | After the projection works (M7). |
 
@@ -374,6 +394,5 @@ Open:
 | # | Question | Why it matters |
 | --- | --- | --- |
 | 2 | How much of the Hydra fields does VIRCAM cover, and in which bands? | Size of the sample; which bands enter the NIR dataset. |
-| 4 | Threshold for the binary projected footprint: 0.5 of the pixel area (proposed default), any overlap, or weights only? | Changes areas and fluxes for small sources. Both binary and weighted values are written anyway (§4.6). |
 | 6 | Default S/N combination in D: weighted sum (proposed) or chi-square image? | Both are offered; only the default is open. |
 | 8 | Is there code from the earlier attempt, outside what §8 lists? | Reuse. |
