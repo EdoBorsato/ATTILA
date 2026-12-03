@@ -157,3 +157,8 @@ def test_noise_correlation():
     smooth = ndimage.gaussian_filter(white, 1.0)
     assert noise_correlation(smooth, block=8) > 2
 
+    # Masked pixels in most squares: still measured, and unbiased.
+    mask = np.zeros(white.shape, bool)
+    mask[::10, ::7] = True
+    assert noise_correlation(white, block=32, mask=mask) == pytest.approx(1.0, abs=0.1)
+

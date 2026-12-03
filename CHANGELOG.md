@@ -41,7 +41,9 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   for a point source from the PSFs. `projected_fluxes` measures
   projected sources on the target image with coverage-weighted pixels
   (area conserved), errors with a noise-correlation factor
-  (`noise_correlation`), and the fraction on missing pixels.
+  (`noise_correlation`, which keeps the partly masked blocks so that
+  large blocks can be measured among masked sources), and the
+  fraction on missing pixels.
 
 ## 0.2.0 (19 November 2026)
 

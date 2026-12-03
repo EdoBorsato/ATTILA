@@ -308,15 +308,19 @@ def noise_correlation(
         block: int = 8,
         mask: Optional[npt.ArrayLike] = None,
         sigma: float = 3.0,
+        min_good: float = 0.75,
     ) -> float:
     """
     Return how much the noise of a sum of pixels exceeds the uncorrelated value.
 
-    The image is cut into `block x block` squares; the robust scatter
-    of their sums is compared with `block` times that of single
-    pixels. Resampled or median-combined images have correlated noise
-    and give a factor above 1. Sources must be masked or rare: the
-    statistics are sigma-clipped.
+    The image is cut into `block x block` squares. The sum of the `n`
+    good pixels of each square, divided by `sqrt(n)`, would have the
+    scatter of single pixels if the noise were independent; the
+    factor is the ratio of the two robust scatters. Resampled or
+    median-combined images have correlated noise and give a factor
+    above 1; residual large-scale structure of the sky makes it grow
+    with `block`. Sources must be masked or rare: the statistics are
+    sigma-clipped.
 
     Parameters
     ----------
@@ -326,10 +330,13 @@ def noise_correlation(
         The side of the squares; about the size of the apertures of
         interest.
     mask
-        `True` for pixels to ignore (sources, missing data); the
-        squares that contain any are dropped.
+        `True` for pixels to ignore (sources, missing data).
     sigma
         The clipping threshold.
+    min_good
+        The squares with a smaller fraction of good pixels are dropped.
+        Requiring every pixel to be good leaves no large squares on a
+        field with masked sources.
 
     Returns
     -------
@@ -346,8 +353,13 @@ def noise_correlation(
 
     _, _, pixel_sigma = sigma_clipped_stats(image[~bad], sigma=sigma)
 
-    sums = np.where(bad, 0.0, image).reshape(ny // block, block, nx // block, block).sum(axis=(1, 3))
-    any_bad = bad.reshape(ny // block, block, nx // block, block).any(axis=(1, 3))
-    _, _, block_sigma = sigma_clipped_stats(sums[~any_bad], sigma=sigma)
+    shape = (ny // block, block, nx // block, block)
+    sums = np.where(bad, 0.0, image).reshape(shape).sum(axis=(1, 3))
+    n_good = (~bad).reshape(shape).sum(axis=(1, 3))
+    use = n_good >= min_good * block ** 2
+    if not use.any():
+        return np.nan
 
-    return float(block_sigma / (block * pixel_sigma))
+    _, _, block_sigma = sigma_clipped_stats(sums[use] / np.sqrt(n_good[use]), sigma=sigma)
+
+    return float(block_sigma / pixel_sigma)
