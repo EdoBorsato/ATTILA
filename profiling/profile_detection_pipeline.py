@@ -3,7 +3,7 @@ Profile the ATTILA detection pipeline stage by stage.
 
 The production pipeline lives outside the repository, in a driver
 script such as
-`/media/eborsato/T7/sunrise_Hydra_mosaic/S/core/detection_pipeline_A_mag_correct_time.py`,
+`$SUNRISE_DATA/sunrise_Hydra_mosaic/S/core/detection_pipeline_A_mag_correct_time.py`,
 which defines three stage functions (`combine`, `detect`, `deblend`)
 and two per-source deblending callables. This harness imports that
 script as a module (its `__main__` guard keeps it from running), then
@@ -23,6 +23,10 @@ Three things are measured that the driver's own timers cannot give:
 Nothing is written next to the pipeline script: all results go to
 `--outdir` and the process runs from there, because `attila_logger`
 opens `example.log` in the current working directory at import time.
+
+The default paths are built from the environment variable
+`SUNRISE_DATA`, the root of the sunrise Hydra project data. When it is
+unset, it falls back to `/media/eborsato/SUNRISE/projects/sunrise_hydra`.
 
 Examples
 --------
@@ -59,15 +63,18 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-DEFAULT_PIPELINE = (
-    "/media/eborsato/T7/sunrise_Hydra_mosaic/S/core/"
-    "detection_pipeline_A_mag_correct_time.py"
+SUNRISE_DATA = Path(
+    os.environ.get(
+        "SUNRISE_DATA", "/media/eborsato/SUNRISE/projects/sunrise_hydra"
+    )
 )
-DEFAULT_DATA = "/media/eborsato/T7/sunrise_Hydra_mosaic/S/data/S_core_cutout"
-DEFAULT_TILING = (
-    "/media/eborsato/T7/sunrise_Hydra_mosaic/S/core/output/tiling/"
-    "tiling_[17_17]"
+MOSAIC_S = SUNRISE_DATA / "sunrise_Hydra_mosaic" / "S"
+
+DEFAULT_PIPELINE = str(
+    MOSAIC_S / "core" / "detection_pipeline_A_mag_correct_time.py"
 )
+DEFAULT_DATA = str(MOSAIC_S / "data" / "S_core_cutout")
+DEFAULT_TILING = str(MOSAIC_S / "core" / "output" / "tiling" / "tiling_[17_17]")
 
 
 def parse_args():
