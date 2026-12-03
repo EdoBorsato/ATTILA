@@ -32,6 +32,16 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   profile fits, resampling to another pixel scale, and the kernels
   that match a set of PSFs to the broadest one (`match_psfs`).
   `write_psf` writes the files that `AP_initialize` reads.
+- `attila.multiwavelength.photometry`: photometry of a footprint
+  across datasets. `segment_aperture_correction` (and
+  `aperture_corrections` for a catalogue) gives, at fixed segment, the
+  fraction of light that a PSF difference moves in or out of it,
+  `F_S(image * K) / F_S(image)` with the matching kernel `K`, from a
+  padded cutout and no model; `psf_aperture_correction` gives the same
+  for a point source from the PSFs. `projected_fluxes` measures
+  projected sources on the target image with coverage-weighted pixels
+  (area conserved), errors with a noise-correlation factor
+  (`noise_correlation`), and the fraction on missing pixels.
 
 ## 0.2.0 (19 November 2026)
 
