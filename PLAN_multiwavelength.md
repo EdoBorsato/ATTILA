@@ -354,7 +354,7 @@ affected.
 | M4 | Mode C and its outputs. | Catalogue of confirmed footprints, with the classes of the groups. |
 | M5 | Mode D: reference grid and resampling as parameters, nearest by default; both S/N combinations. | Stacked detection, compared with C. |
 | M6 | Documentation, CHANGELOG, tests. | Release 0.2.1. |
-| M7 | PSF matching, once the projection works. Whether it enters 0.2.1 or follows is decided then. | Colours inside footprints no longer flagged. |
+| M7 | PSF matching, once the projection works. Whether it enters 0.2.1 or follows is decided then. | Colours inside footprints no longer flagged. **Started 3 December 2026**: `attila/multiwavelength/psf.py`, tests in `tests/test_psf.py`; the PSF of the VIRCAM H image and the matching kernels were built. Still to do: apply the kernels in modes C and D. |
 
 ## 6. Risks
 

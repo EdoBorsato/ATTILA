@@ -25,6 +25,13 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   projections are 2 to 9 times faster than the first version; only
   the pixels near the edge of a footprint are sampled, with the same
   result. `Sources.project_to` is a shortcut for `project_sources`.
+- `attila.multiwavelength.psf`: the PSF of a dataset built from star
+  positions (`build_epsf`, photutils `EPSFBuilder` with the settings
+  of the VST core PSFs, without the smoothing that broadens PSFs at
+  oversampling 1), its curve of growth, FWHM and 1D profile for the
+  profile fits, resampling to another pixel scale, and the kernels
+  that match a set of PSFs to the broadest one (`match_psfs`).
+  `write_psf` writes the files that `AP_initialize` reads.
 
 ## 0.2.0 (19 November 2026)
 
