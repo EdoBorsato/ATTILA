@@ -29,7 +29,9 @@ make the fluxes in `S` not directly comparable:
 Functions
 ---------
 - `segment_aperture_correction`, `aperture_corrections`: the
-  correction of one source, of a catalogue.
+  correction of one source, of a catalogue. For a catalogue the image
+  is convolved once (`convolve_image`) and the corrections are read
+  off it (`corrections_from_convolved`).
 - `psf_aperture_correction`: the same for a point source, from PSFs.
 - `projected_fluxes`: coverage-weighted fluxes, errors and flags of
   projected sources on a target image.
@@ -46,10 +48,10 @@ from astropy.stats import sigma_clipped_stats
 from astropy.table import Table
 
 
-def _cut(image, y0, y1, x0, x1, fill=np.nan):
+def _cut(image, y0, y1, x0, x1, fill=np.nan, dtype=float):
     """Return `image[y0:y1, x0:x1]`, filled with `fill` outside the image."""
     ny, nx = image.shape
-    out = np.full((y1 - y0, x1 - x0), fill, dtype=float)
+    out = np.full((y1 - y0, x1 - x0), fill, dtype=dtype)
 
     sy0, sy1 = max(y0, 0), min(y1, ny)
     sx0, sx1 = max(x0, 0), min(x1, nx)
@@ -116,8 +118,144 @@ def segment_aperture_correction(
     return float(after / before)
 
 
+def convolve_image(
+        image: npt.ArrayLike,
+        kernel: npt.ArrayLike,
+        region: Optional[Tuple[int, int, int, int]] = None,
+        tile: int = 2048,
+        dtype=np.float32,
+        precision=np.float64,
+        workers: Optional[int] = -1,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Convolve an image with a kernel once, by tiles, and flag the unusable pixels.
+
+    The tiles are read with a border of the half-size of the kernel, so
+    the result equals the convolution of the whole image: the value of
+    a pixel is the same as in any cutout that holds the kernel around
+    it (`segment_aperture_correction`).
+
+    Parameters
+    ----------
+    image
+        The image; may be a memory map. NaN pixels count as 0 in the
+        convolution and are flagged.
+    kernel
+        Odd-sided kernel.
+    region
+        `(y0, y1, x0, x1)`: convolve only this part of the image (the
+        output has its shape); `None` for the whole image.
+    tile
+        Side of the tiles.
+    dtype
+        Type of the output.
+    precision
+        Type of the computation. `numpy.float32` is about twice as
+        fast, but its rounding error scales with the brightest pixel
+        of each tile, which can bias faint sources next to bright
+        stars.
+    workers
+        Threads of the FFTs (`scipy.fft`); -1 for all the cores.
+
+    Returns
+    -------
+    convolved : numpy.ndarray
+        The convolved region.
+    bad : numpy.ndarray
+        `True` where the kernel around the pixel reaches a NaN pixel or
+        the outside of the image: a segment that holds such a pixel
+        in its box has no correction.
+    """
+    from scipy import fft, ndimage
+    from scipy.signal import fftconvolve
+
+    kernel = np.asarray(kernel, dtype=precision)
+    pad = kernel.shape[0] // 2
+    y0, y1, x0, x1 = region if region is not None else (0, image.shape[0], 0, image.shape[1])
+
+    convolved = np.empty((y1 - y0, x1 - x0), dtype=dtype)
+    bad = np.empty((y1 - y0, x1 - x0), dtype=bool)
+
+    with fft.set_workers(workers if workers is not None else 1):
+        for ty in range(y0, y1, tile):
+            for tx in range(x0, x1, tile):
+                ey, ex = min(ty + tile, y1), min(tx + tile, x1)
+                cut = _cut(image, ty - pad, ey + pad, tx - pad, ex + pad, dtype=precision)
+                missing = ~np.isfinite(cut)
+
+                out = (slice(ty - y0, ey - y0), slice(tx - x0, ex - x0))
+                if missing.any():
+                    cut[missing] = 0.0
+                    # Any missing pixel (or the outside) within the square of the kernel.
+                    reach = ndimage.maximum_filter(missing, size=2 * pad + 1, mode='constant', cval=True)
+                    bad[out] = reach[pad:pad + ey - ty, pad:pad + ex - tx]
+                else:
+                    bad[out] = False
+                convolved[out] = fftconvolve(cut, kernel, mode='valid')
+
+    return convolved, bad
+
+
+def corrections_from_convolved(
+        sources,
+        image: npt.ArrayLike,
+        convolved: npt.ArrayLike,
+        bad: npt.ArrayLike,
+        offset: Tuple[int, int] = (0, 0),
+        origin: Tuple[int, int] = (0, 0),
+    ) -> np.ndarray:
+    """
+    Read the segment aperture corrections off a convolved image.
+
+    `C = F_S(convolved) / F_S(image)` for every source: two sums over
+    its segment.
+
+    Parameters
+    ----------
+    sources : attila.tiling.sources.Sources
+        The catalogue, on the grid of `image` up to `offset`.
+    image
+        The image; may be a memory map.
+    convolved, bad
+        The output of `convolve_image`.
+    offset
+        `(dy, dx)` from the grid of the sources to `image`.
+    origin
+        `(y0, x0)`: the pixel of `image` at `convolved[0, 0]` (the start
+        of the `region` given to `convolve_image`).
+
+    Returns
+    -------
+    numpy.ndarray
+        One correction per source; NaN where the flux in the segment is
+        not positive or the box of the segment holds a flagged pixel
+        (as `segment_aperture_correction`).
+    """
+    result = np.full(len(sources), np.nan)
+    dy, dx = offset
+    oy, ox = origin
+
+    for i, source in enumerate(sources.sources):
+        if source.segment is None or source.segment.size == 0:
+            continue
+        b = source.bbox
+        box = (b.iymin + dy, b.iymax + dy, b.ixmin + dx, b.ixmax + dx)
+        flags = _cut(bad, box[0] - oy, box[1] - oy, box[2] - ox, box[3] - ox, fill=1.0)
+        if flags.any():
+            continue
+
+        before = _cut(image, *box)[source.segment].sum()
+        if before <= 0:
+            continue
+        after = _cut(convolved, box[0] - oy, box[1] - oy, box[2] - ox, box[3] - ox)[source.segment].sum()
+        result[i] = after / before
+
+    return result
+
+
 def aperture_corrections(sources, image: npt.ArrayLike, kernel: npt.ArrayLike,
-                         offset: Tuple[int, int] = (0, 0)) -> np.ndarray:
+                         offset: Tuple[int, int] = (0, 0), method: str = 'image',
+                         tile: int = 2048) -> np.ndarray:
     """
     Return the segment aperture correction of every source of a catalogue.
 
@@ -127,22 +265,47 @@ def aperture_corrections(sources, image: npt.ArrayLike, kernel: npt.ArrayLike,
         The catalogue, on the grid of `image` up to `offset`.
     image, kernel, offset
         As in `segment_aperture_correction`.
+    method
+        `'image'` (default): convolve once the part of the image that
+        holds the catalogue (`convolve_image`) and read every
+        correction off it (`corrections_from_convolved`). `'cutout'`:
+        convolve a padded cutout per source
+        (`segment_aperture_correction`); the same values, slower for
+        catalogues, but no image-sized array in memory.
+    tile
+        Side of the tiles of `convolve_image`.
 
     Returns
     -------
     numpy.ndarray
         One correction per source (NaN where it cannot be computed).
     """
-    result = np.full(len(sources), np.nan)
+    if method == 'cutout':
+        result = np.full(len(sources), np.nan)
+        for i, source in enumerate(sources.sources):
+            if source.segment is None or source.segment.size == 0:
+                continue
+            b = source.bbox
+            result[i] = segment_aperture_correction(image, source.segment, (b.iymin, b.iymax, b.ixmin, b.ixmax),
+                                                    kernel, offset)
+        return result
 
-    for i, source in enumerate(sources.sources):
-        if source.segment is None or source.segment.size == 0:
-            continue
-        b = source.bbox
-        result[i] = segment_aperture_correction(image, source.segment, (b.iymin, b.iymax, b.ixmin, b.ixmax),
-                                                kernel, offset)
+    if method != 'image':
+        raise ValueError(f"method must be 'image' or 'cutout', not {method!r}")
 
-    return result
+    boxes = [s.bbox for s in sources.sources if s.segment is not None and s.segment.size]
+    if not boxes:
+        return np.full(len(sources), np.nan)
+
+    dy, dx = offset
+    ny, nx = image.shape
+    region = (max(min(b.iymin for b in boxes) + dy, 0), min(max(b.iymax for b in boxes) + dy, ny),
+              max(min(b.ixmin for b in boxes) + dx, 0), min(max(b.ixmax for b in boxes) + dx, nx))
+    if region[0] >= region[1] or region[2] >= region[3]:
+        return np.full(len(sources), np.nan)
+
+    convolved, bad = convolve_image(image, kernel, region=region, tile=tile)
+    return corrections_from_convolved(sources, image, convolved, bad, offset, origin=(region[0], region[2]))
 
 
 def psf_aperture_correction(

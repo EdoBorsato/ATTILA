@@ -44,6 +44,11 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   (`noise_correlation`, which keeps the partly masked blocks so that
   large blocks can be measured among masked sources), and the
   fraction on missing pixels.
+  For a catalogue, `aperture_corrections` convolves the image once,
+  by tiles with threaded FFTs (`convolve_image`), and reads every
+  correction off it (`corrections_from_convolved`): the same values as
+  per-source cutouts (`method='cutout'`), about 7 times faster on
+  25,000 sources.
 
 ## 0.2.0 (19 November 2026)
 

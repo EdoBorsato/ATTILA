@@ -9,6 +9,7 @@ from scipy import ndimage
 
 from attila.multiwavelength.photometry import (
     aperture_corrections,
+    convolve_image,
     noise_correlation,
     projected_fluxes,
     psf_aperture_correction,
@@ -115,6 +116,44 @@ def test_aperture_corrections_of_a_catalogue():
 
     assert result.shape == (2,)
     assert np.all(result < 1) and np.allclose(result[0], result[1], atol=1e-3)
+
+
+def test_image_method_equals_cutouts():
+    # Many sources, irregular light, NaN holes and sources at the edges:
+    # convolving the image once gives the per-source values.
+    rng = np.random.default_rng(5)
+    shape = (300, 260)
+    image = ndimage.gaussian_filter(rng.normal(0, 1, shape), 2.0) * 30 + rng.normal(0, 0.05, shape)
+    for _ in range(25):
+        image += 400 * gaussian(rng.uniform(2.5, 6), shape[0], rng.uniform(0, shape[1]), rng.uniform(0, shape[0]))[
+            :, :shape[1]]
+    image[100:104, 50:53] = np.nan
+    kernel = matching_kernel(gaussian(3.0, 21), gaussian(4.2, 21))
+
+    sources = []
+    for label in range(1, 80):
+        h, w = rng.integers(4, 30, 2)
+        y, x = rng.integers(-3, shape[0] - h + 3), rng.integers(-3, shape[1] - w + 3)
+        seg = rng.random((h, w)) < 0.7
+        sources.append(Source(seg, None, label, int(seg.sum()), BoundingBox(x, x + w, y, y + h)))
+    catalogue = Sources(sources, header(shape))
+
+    for offset in ((0, 0), (2, -3)):
+        a = aperture_corrections(catalogue, image, kernel, offset, method='cutout')
+        b = aperture_corrections(catalogue, image, kernel, offset, method='image', tile=64)
+        assert np.array_equal(np.isnan(a), np.isnan(b))
+        assert np.isnan(a).sum() > 5 and (~np.isnan(a)).sum() >= 20
+        assert np.allclose(a, b, rtol=1e-5, equal_nan=True)
+
+
+def test_convolve_image_tiles():
+    rng = np.random.default_rng(6)
+    image = rng.normal(0, 1, (150, 170))
+    kernel = gaussian(3.0, 11)
+    one, _ = convolve_image(image, kernel, tile=1000, dtype=float)
+    tiled, bad = convolve_image(image, kernel, tile=37, dtype=float)
+    assert np.allclose(one, tiled)
+    assert bad[:5].all() and not bad[5:-5, 5:-5].any()
 
 
 def test_projected_fluxes_conserve_flux():
