@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1 (in development)
+
+Minor additions on the 0.2 line, on the way to 1.0.0.
+
+- `Extinction`: when `extinction_maps_folder` is not given, the dust
+  maps are read from the `data_dir` of the `dustmaps` configuration
+  (`~/.dustmapsrc`) if it holds an `sfd/` folder, and otherwise from
+  `dustmaps/` at the repository root as before.
+- Added `envs/`: exports of the conda environments used in
+  development.
+
 ## 0.2.0 (19 November 2026)
 
 - Added `attila.tiling.healpix`: tiles defined as HEALPix cells and
