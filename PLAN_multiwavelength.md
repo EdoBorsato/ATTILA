@@ -1,16 +1,17 @@
-# Plan proposal: detection across datasets (multi-wavelength), 0.2.x
+# Plan proposal: detection across datasets (multi-wavelength), 0.2.1
 
-Status: proposal, 3 December 2026. Nothing here is implemented. It is
-an add-on of the 0.2 line, on the way to 1.0.0: everything is new
-code, and the current g + r path keeps its behaviour. The statements
-about the current code were checked in the source of `dev-0.2` on
-that day, with file and line references.
+Status: proposal, 3 December 2026, with the first decisions recorded
+in §9. Nothing here is implemented. It is an add-on of the 0.2 line,
+released as 0.2.1 on the way to 1.0.0: everything is new code, and
+the current g + r path keeps its behaviour. The statements about the
+current code were checked in the source of `dev-0.2` on that day,
+with file and line references.
 
 ## 1. Goal
 
-Compare and combine images taken with different cameras, for example
-the VST optical mosaic (g, r) and near-infrared (NIR) images of the
-same field. Four ways of doing it are wanted:
+Compare and combine images taken with different cameras: the VST
+optical mosaic (g, r) and the near-infrared (NIR) VIRCAM images of
+the same field (§2b). Four ways of doing it are wanted:
 
 | Mode | What is done |
 | --- | --- |
@@ -45,6 +46,33 @@ Principle (the user's idea, kept as the design rule):
 | Projection | Expressing a segment on another grid, without touching any image. |
 | Coverage | For a pixel of the target grid, the fraction of its area that lies inside the projected segment, between 0 and 1. |
 | Reference grid | The grid on which modes C and D work. |
+
+## 2b. The NIR data: VIRCAM
+
+The data are VIRCAM images (the NIR camera of VISTA), being
+downloaded on 3 December 2026. What is known of the instrument, to be
+checked on the files at M0:
+
+| Item | VST (Hydra mosaic) | VIRCAM |
+| --- | --- | --- |
+| Pixel scale | 0.20" (resampled mosaic, from its WCS) | 0.339" native |
+| Bands | g, r | Z, Y, J, H, Ks (which ones: to check) |
+| Noise | RMS maps (`_noise`) | Usually confidence or weight maps; `Field(noise_type='weights')` reads them but does not convert them to an RMS |
+| Calibration | Gaia-tied astrometry (to check) | Archive products are commonly calibrated on 2MASS (to check) |
+
+Consequences for the design:
+
+- The pixel-scale ratio is about 1.7. Projecting a VST segment onto
+  VIRCAM uses `s = ceil(2 * 0.339 / 0.20) = 4` samples per side; the
+  other way 2. Small enough that binary footprints stay meaningful.
+- If the astrometry is tied to 2MASS on one side and Gaia on the
+  other, a systematic offset of about 0.1" or more is possible: M0
+  measures it.
+- The weight maps must be turned into RMS maps (`1 / sqrt(w)`, up to
+  a scale to calibrate on empty sky) before the S/N of the detection
+  array has a meaning.
+- The filter curves (SVO identifiers `Paranal/VISTA.J` and so on) go
+  into `synphot_filters/` for the extinction.
 
 ## 3. What the HEALPix tiling already does
 
@@ -201,24 +229,59 @@ sharper footprints by the PSF difference is worth testing.
 
 **D. Stack.** This is the only mode that resamples images.
 
-1. Choose the reference grid. The optical grid is finer, and
-   resampling the NIR onto it correlates the NIR noise; a coarser
-   common grid avoids that but loses resolution. See question 3.
-2. Resample per cell, inside the function of a `LazyDetectionArray`
-   (`reproject`, already installed in the `sunrise` env, 0.19.0), so
-   memory stays bounded as now.
-3. Combine in S/N space: every dataset contributes its own S/N map,
-   which needs no common units or zero points. The two usual choices
-   are a weighted sum `sum(w_i S/N_i) / sqrt(sum(w_i^2))` and the
-   chi-square image of Szalay, Connolly & Szokoly (1999). See
-   question 6.
-4. Correlated noise: the stacked S/N no longer has unit scatter. It
-   is renormalised by the scatter measured on empty sky in each cell.
-5. Detect as usual. Then project the segments back to every dataset
+1. **Reference grid: a parameter** of the combination, set in the
+   driver script (`reference='vst'`). Default: the finest grid of the
+   datasets, the VST here.
+2. **Resampling: a parameter**, default `'nearest'`. Every pixel of
+   the reference grid takes the value of the pixel of the other grid
+   that contains its centre, so a VIRCAM pixel fills about 1.7 x 1.7
+   VST pixels with its own value. The pixel-to-pixel lookup is the
+   same local affine map as the projection of segments (4.2), so the
+   default needs no new dependency. Why it suits detection:
+   - the values are not averaged, so the S/N of every pixel keeps
+     its distribution (unit scatter on empty sky);
+   - the price is blocks of identical values, which correlate the
+     noise on the scale of the coarse pixel; after the smoothing of
+     the detection array this changes the scatter, hence step 5.
+   The alternatives `'interp'` and `'adaptive'` use `reproject`
+   (0.19.0 is in the `sunrise` env).
+3. Resample per cell, inside the function of a `LazyDetectionArray`,
+   so memory stays bounded as now. The margin of a piece grows by
+   one coarse pixel.
+4. Combine in S/N space: every dataset contributes its own S/N map,
+   which needs no common units or zero points. Both usual choices are
+   offered, as a parameter: the weighted sum
+   `sum(w_i S/N_i) / sqrt(sum(w_i^2))` (default) and the chi-square
+   image of Szalay, Connolly & Szokoly (1999).
+5. Correlated noise: the stacked, smoothed S/N no longer has unit
+   scatter. It is renormalised by the scatter measured on empty sky
+   in each cell.
+6. Detect as usual. Then project the segments back to every dataset
    (4.2) and measure on native pixels.
 
-PSF matching is not needed for detection. It would be needed for
-colours measured through apertures, which is out of scope (§7).
+PSF matching is not needed for detection. It is needed for colours
+measured through the same apertures, and is the follow-up once the
+projection works (M7).
+
+### 4.6 Catalogue outputs
+
+Every output that the modes allow is written, in the catalogue folder
+of the run, one table per item:
+
+| Output | Mode | Content |
+| --- | --- | --- |
+| Catalogue of each dataset | all | As today: packed segments and properties, with `cell_id`. |
+| Forced measurements | A, B | For every source, the other dataset measured inside the projected footprint: flux, mean surface brightness, S/N, area, coverage-weighted and binary. |
+| Pairs | A, B, C | Every overlapping pair: labels, cells, `n_AB`, both fractions, intersection over union, centroid offset. |
+| Groups | A, B, C | Every connected group: members, class (1-1, 1-n, n-1, n-m, A only, B only), owning cell. |
+| Confirmed footprints | C | Intersection and union of every group, as segments on the reference grid, with their properties in every dataset. |
+| Stacked catalogue | D | Sources of the stacked detection, projected back and measured in every dataset on native pixels. |
+| Recovery summary | A, B, C, D | Recovered fraction and footprint-size ratio in bins of surface brightness and area, per dataset. |
+| Colours inside footprints | A, B, C, D | Flagged as not PSF-matched until M7. |
+
+The parameters of the run (reference grid, resampling, coverage
+threshold, S/N combination, astrometric offset applied) are written
+with the catalogue, as `write_catalogue` does now.
 
 ### 4.5 Where the code goes
 
@@ -231,9 +294,10 @@ colours measured through apertures, which is out of scope (§7).
 | Mode D (resampling, S/N combination, renormalisation) | new `attila/multiwavelength/stacking.py` |
 | Drivers of modes A to D | `attila/pipelines.py` |
 
-Dependencies: the projection and the pairing need only `numpy`,
-`astropy` and `astropy-healpix`, which are already required. Mode D
-needs `reproject`, added as an optional extra
+Dependencies: the projection, the pairing and mode D with nearest
+resampling need only `numpy`, `astropy` and `astropy-healpix`, which
+are already required. The other resampling methods of mode D need
+`reproject`, added as an optional extra
 (`multiwavelength = ["reproject"]`). NIR filter curves go into
 `synphot_filters/` for the extinction.
 
@@ -244,13 +308,14 @@ affected.
 
 | Milestone | Content | Done when |
 | --- | --- | --- |
-| M0 | Inventory of the NIR data: instrument, bands, pixel scale, PSF, units, noise maps, coverage of the Hydra fields. Relative astrometry against the VST with Gaia stars. | The overlap and the offset are known. |
-| M1 | `Dataset`, detection array per dataset with the kernel in arcsec. The NIR detected alone with `detect_in_cells` on the tiling of the optical. | A NIR catalogue whose `cell_id` matches the optical one. |
+| M0 | Inventory of the VIRCAM data (§2b): bands, pixel scale, PSF, units, weight maps and their conversion to RMS, how the background was subtracted, coverage of the Hydra fields. Relative astrometry against the VST with Gaia stars. | The overlap, the noise model and the offset are known. |
+| M1 | `Dataset`, detection array per dataset with the kernel in arcsec. VIRCAM detected alone with `detect_in_cells` on the tiling of the VST. | A VIRCAM catalogue whose `cell_id` matches the VST one. |
 | M2 | Projection (4.2) with its unit tests and a timing. | Tests pass; time per source measured. |
-| M3 | Modes A and B, pairing (4.3), forced measurement. | Recovered fraction versus surface brightness on the Hydra overlap. |
-| M4 | Mode C. | Catalogue of confirmed footprints, with the classes of the groups. |
-| M5 | Mode D. | Stacked detection, compared with C. |
-| M6 | Documentation, CHANGELOG, tests. | Release in the 0.2 line. |
+| M3 | Modes A and B, pairing (4.3), forced measurements, their outputs (4.6). | Recovered fraction versus surface brightness on the Hydra overlap. |
+| M4 | Mode C and its outputs. | Catalogue of confirmed footprints, with the classes of the groups. |
+| M5 | Mode D: reference grid and resampling as parameters, nearest by default; both S/N combinations. | Stacked detection, compared with C. |
+| M6 | Documentation, CHANGELOG, tests. | Release 0.2.1. |
+| M7 | PSF matching, once the projection works. Whether it enters 0.2.1 or follows is decided then. | Colours inside footprints no longer flagged. |
 
 ## 6. Risks
 
@@ -259,9 +324,13 @@ affected.
 - **PSF and depth differences** are easy to read as detection
   differences. The comparison must be made as a function of surface
   brightness and size, not as a single fraction.
-- **Large pixel-scale ratios.** With a coarse camera (WISE, 2.75")
-  one pixel covers about 170 VST pixels, and a binary footprint means
-  little there. Keep the coverage map and use weighted sums.
+- **Large pixel-scale ratios.** Not an issue for VIRCAM (1.7), but
+  with a coarse camera (WISE, 2.75") one pixel covers about 170 VST
+  pixels and a binary footprint means little. The coverage map and
+  the weighted sums are kept for that case.
+- **Noise model of VIRCAM.** Weight maps are relative; the RMS they
+  imply must be scaled on empty sky, or every S/N is off by a
+  constant.
 - **Background subtraction in the NIR.** NIR reductions often remove
   the background on small scales, which removes low-surface-brightness
   light. For LSB galaxies this can dominate any comparison. Check how
@@ -273,8 +342,8 @@ affected.
 
 ## 7. Out of scope
 
-- PSF-matched multi-band photometry (colours through matched
-  apertures) beyond the sums inside projected footprints.
+- PSF-matched multi-band photometry, until M7: the colours inside
+  the footprints are written but flagged.
 - Joint deblending of several datasets. It belongs to the scene
   modelling of the 0.3 line (future 2.x); scarlet2 is designed to fit
   observations with different resolutions together (not verified for
@@ -288,15 +357,23 @@ The only earlier code found that resamples between grids is
 resamples whole VST images of two pointings with `reproject_interp`.
 Nothing projects segments.
 
-## 9. Questions
+## 9. Decisions and questions
+
+Decided on 3 December 2026:
+
+| # | Question | Decision |
+| --- | --- | --- |
+| 1 | Which NIR data? | VIRCAM; download in progress. Details at M0 (§2b). |
+| 3 | Reference grid for C and D | A parameter of the combination, set in the driver script. Default: the finest grid (VST), with the other datasets resampled by nearest pixel (§4.4 D). |
+| 5 | What to compare in A and B | Every catalogue output the modes allow (§4.6). |
+| 7 | Releases | One release, 0.2.1. |
+| - | PSF matching | After the projection works (M7). |
+
+Open:
 
 | # | Question | Why it matters |
 | --- | --- | --- |
-| 1 | Which NIR data: instrument, bands, pixel scale, PSF, depth, units, kind of noise map? | Sets the supersampling, the choice of the reference grid and the risks of §6. |
-| 2 | How much of the Hydra fields does the NIR cover? | Size of the comparison sample. |
-| 3 | Reference grid for C and D: the optical (finer), the NIR, or a common coarser grid? | Trade-off between resolution and correlated noise. |
-| 4 | Threshold for the binary projected footprint: 0.5 of the pixel area, any overlap, or always weights? | Changes areas and fluxes for small sources. |
-| 5 | In A and B, what does "compare the outcome" mean: recovered fraction, flux or colour inside the footprint, footprint size ratio? | Defines the outputs and the figures. |
-| 6 | Stack in D: weighted S/N sum or chi-square image? | The chi-square image does not need weights but has a non-Gaussian background. |
-| 7 | One release (0.2.1) or two (projection, A and B in 0.2.1; C and D in 0.2.2)? | Release plan on the way to 1.0.0. |
+| 2 | How much of the Hydra fields does VIRCAM cover, and in which bands? | Size of the sample; which bands enter the NIR dataset. |
+| 4 | Threshold for the binary projected footprint: 0.5 of the pixel area (proposed default), any overlap, or weights only? | Changes areas and fluxes for small sources. Both binary and weighted values are written anyway (§4.6). |
+| 6 | Default S/N combination in D: weighted sum (proposed) or chi-square image? | Both are offered; only the default is open. |
 | 8 | Is there code from the earlier attempt, outside what §8 lists? | Reuse. |
