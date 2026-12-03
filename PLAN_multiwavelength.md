@@ -49,9 +49,8 @@ Principle (the user's idea, kept as the design rule):
 
 ## 2b. The NIR data: VIRCAM
 
-The data are VIRCAM images (the NIR camera of VISTA), being
-downloaded on 3 December 2026. What is known of the instrument, to be
-checked on the files at M0:
+The data are VIRCAM images (the NIR camera of VISTA). What is known
+of the instrument, to be checked on the files at M0:
 
 | Item | VST (Hydra mosaic) | VIRCAM |
 | --- | --- | --- |
@@ -75,6 +74,10 @@ Consequences for the design:
   array has a meaning.
 - The filter curves (SVO identifiers `Paranal/VISTA.J` and so on) go
   into `synphot_filters/` for the extinction.
+
+What arrived (first part of M0): one band, H. The inventory of the
+files and the first checks are kept with the data, not in this
+repository.
 
 ## 3. What the HEALPix tiling already does
 
@@ -400,6 +403,7 @@ Decided on 3 December 2026:
 | # | Question | Decision |
 | --- | --- | --- |
 | 1 | Which NIR data? | VIRCAM; download in progress. Details at M0 (§2b). |
+| 2 | VIRCAM coverage and bands | H only; the coverage is recorded with the data (§2b). |
 | 3 | Reference grid for C and D | A parameter of the combination, set in the driver script. Default: the finest grid (VST), with the other datasets resampled by nearest pixel (§4.4 D). |
 | 4 | Threshold of the binary projected footprint | A parameter, default 0.5 of the pixel area. |
 | 5 | What to compare in A and B | Every catalogue output the modes allow (§4.6). |
@@ -411,6 +415,6 @@ Open:
 
 | # | Question | Why it matters |
 | --- | --- | --- |
-| 2 | How much of the Hydra fields does VIRCAM cover, and in which bands? | Size of the sample; which bands enter the NIR dataset. |
+| 9 | Which version of the H image to use, and its zero point? | Extended light and colours of large galaxies; photometry in H. |
 | 6 | Default S/N combination in D: weighted sum (proposed) or chi-square image? | Both are offered; only the default is open. |
 | 8 | Is there code from the earlier attempt, outside what §8 lists? | Reuse. |
