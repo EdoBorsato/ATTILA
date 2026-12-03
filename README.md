@@ -72,7 +72,8 @@ This repository is under active development.
 | `CHANGELOG.md` | | What changed in each version. |
 | `KNOWN_ISSUES.md` | | Open bugs and inconsistencies, and what was fixed. |
 
-Not tracked: `dustmaps/` (SFD maps, 129 MB), `attila.zip` (old
+Not tracked: `dustmaps/` (SFD maps, 129 MB, if kept in the
+repository), `attila.zip` (old
 snapshot), `mtobjects/` (MTObjects comparison, not published yet),
 `archive/` (local copies of retired code) and `profiling/results/`.
 
@@ -100,17 +101,21 @@ fits and the interactive tools; `compression` adds the zstd
 compression of the source catalogues.
 
 The SFD dust maps (about 130 MB) are not in the repository. Download
-them once into a `dustmaps/` folder at the repository root:
+them once into a folder of your choice, here `dustmaps/` at the
+repository root:
 
 ```bash
 python -c "from dustmaps.config import config; \
-config['data_dir'] = 'dustmaps'; \
+config['data_dir'] = '$PWD/dustmaps'; \
 import dustmaps.sfd; dustmaps.sfd.fetch()"
 ```
 
-This also makes `dustmaps/` the default data folder of the `dustmaps`
-package. Maps stored elsewhere can be used by passing
-`extinction_maps_folder` to `Extinction`.
+This stores the folder as `data_dir` in `~/.dustmapsrc`, the
+configuration of the `dustmaps` package, which ATTILA reads. To use
+maps kept elsewhere, for example on an external drive, set `data_dir`
+to that folder (the one holding `sfd/`) in the same way, or pass
+`extinction_maps_folder` to `Extinction`. If `data_dir` is not set or
+has no `sfd/`, ATTILA looks in `dustmaps/` at the repository root.
 
 Check the installation with:
 
@@ -175,8 +180,9 @@ deblended = Sources.load_light("output/deblend/1_100_10")
 The pipeline is driven by a script that lives next to the data and
 defines the stages with the parameters of that data set. It expects
 `<prefix>_<band>_data.fits` and `<prefix>_<band>_noise.fits`, a saved
-`Tiling`, and the `synphot_filters/` and `dustmaps/` folders (by
-default those at the repository root). `attila/pipelines.py` is the
+`Tiling`, the `synphot_filters/` folder (by default the one at the
+repository root) and the dust maps (see Installation).
+`attila/pipelines.py` is the
 in-package template of such a script:
 
 ```python

@@ -683,8 +683,10 @@ def detect(output_detarray_dict: Dict, field: Field, tiling: Tiling):
     7. Output. The sources are saved with `Sources.save_light` in
        `./output/detection/<threshold>_<nconn>/`.
 
-    The filter curves and the SFD dust map are read from the
-    `synphot_filters` and `dustmaps` folders of the repository.
+    The filter curves are read from the `synphot_filters` folder of
+    the repository, and the SFD dust map from the `data_dir` of the
+    `dustmaps` configuration, or from the `dustmaps` folder of the
+    repository when that is not set (see `Extinction`).
 
     Parameters
     ----------

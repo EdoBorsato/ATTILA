@@ -17,7 +17,9 @@ contains it. The resulting array is assigned to
 `attila.properties.properties.Properties.A`.
 """
 
+from dustmaps.config import config as dustmaps_config
 from dustmaps.sfd import SFDQuery
+from dustmaps.std_paths import fix_path
 
 from astropy.coordinates import SkyCoord
 
@@ -38,8 +40,42 @@ import shapely as sh
 
 from os import path
 
-# Root of the repository, which holds the filter curves and dust maps.
+# Root of the repository, which holds the filter curves and, unless the
+# `dustmaps` configuration names another folder, the dust maps.
 _REPO_ROOT = path.dirname(path.dirname(path.dirname(path.abspath(__file__))))
+
+
+def _default_extinction_maps_folder():
+    """
+    Return the folder the dust maps are read from when none is given.
+
+    The `data_dir` of the configuration of the `dustmaps` package is
+    used when it is set and holds an `sfd` sub-folder. That
+    configuration is the JSON file `~/.dustmapsrc`, or the file named
+    by the environment variable `DUSTMAPS_CONFIG_FNAME`, and it is
+    shared by every environment of the user. Otherwise the `dustmaps`
+    folder at the root of the repository is used, as in earlier
+    versions.
+
+    `~` and environment variables in `data_dir` are expanded, and a
+    relative `data_dir` is taken from the current working directory,
+    as the `dustmaps` package itself does. The check for `sfd` keeps
+    a relative `data_dir` such as `'dustmaps'`, set when the maps were
+    fetched from the repository root, from pointing to a missing
+    folder when the code runs from another directory.
+
+    Returns
+    -------
+    str
+        The folder that holds the `sfd` sub-folder with the SFD maps.
+    """
+    data_dir = dustmaps_config.get('data_dir')
+
+    if data_dir and path.isdir(path.join(fix_path(data_dir), 'sfd')):
+        return fix_path(data_dir)
+
+    return path.join(_REPO_ROOT, 'dustmaps')
+
 
 class Extinction:
     """
@@ -112,8 +148,10 @@ class Extinction:
             The folder with the filter transmission curves. `None`
             means the `synphot_filters` folder of the repository.
         extinction_maps_folder : str
-            The folder with the dust maps. `None` means the `dustmaps`
-            folder of the repository.
+            The folder with the dust maps. `None` means the `data_dir`
+            of the `dustmaps` configuration (`~/.dustmapsrc`) when it
+            is set, and otherwise the `dustmaps` folder of the
+            repository.
         bands : list of str
             The names of the filter files, without extension (for
             example `'SLOAN_SDSS.g'`), in the order wanted for the
@@ -133,7 +171,7 @@ class Extinction:
             self.filters_folder = filters_folder
 
         if extinction_maps_folder is None:
-            self.extinction_maps_folder = path.join(_REPO_ROOT, 'dustmaps')
+            self.extinction_maps_folder = _default_extinction_maps_folder()
         else:
             self.extinction_maps_folder = extinction_maps_folder
 
