@@ -49,6 +49,13 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   correction off it (`corrections_from_convolved`): the same values as
   per-source cutouts (`method='cutout'`), about 7 times faster on
   25,000 sources.
+- `compute_edge_distances(method='image')` (the default): one label map
+  of the catalogue and one tiled chessboard distance transform instead
+  of one Euclidean transform per footprint. The maps are lower bounds
+  of the exact ones (all a projection needs), so the coverages are the
+  same; overlapping footprints fall back to `method='segment'`.
+  About 1.5 times faster on 73,000 Hydra segments, for slightly more
+  edge sampling.
 
 ## 0.2.0 (19 November 2026)
 

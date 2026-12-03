@@ -551,3 +551,33 @@ def test_edge_maps_are_cached(grids):
 
     for a, b in zip(first.sources, full.sources):
         assert np.array_equal(a.coverage, b.coverage)
+
+
+def test_image_edge_maps_are_lower_bounds(grids):
+    # Touching and overlapping irregular footprints: the maps of the
+    # 'image' method never exceed the per-footprint ones, and the
+    # projections are the same.
+    vst, nir = grids
+
+    sources = []
+    corners = [(1000, 1000), (1000, 1100), (1090, 1040), (1500, 900), (1530, 930), (2000, 2500)]
+    for label, (y, x) in enumerate(corners, start=1):
+        segment = irregular((120, 110), label)
+        sources.append(Source(segment, None, label, int(segment.sum()),
+                              BoundingBox(x, x + segment.shape[1], y, y + segment.shape[0])))
+    catalogue = Sources(sources, header_of(vst, VST_SHAPE))
+
+    exact = Sources([Source(s.segment, None, s.label, s.area, s.bbox) for s in sources], catalogue.header)
+    assert compute_edge_distances(exact, method='segment') == len(sources)
+    assert compute_edge_distances(catalogue, method='image', tile=64) == len(sources)
+
+    for a, b in zip(catalogue.sources, exact.sources):
+        assert a.edge_distance.shape == b.edge_distance.shape and a.edge_pad == b.edge_pad
+        assert np.all(a.edge_distance <= b.edge_distance)
+        # Inside a footprint, at most ~1.4 times smaller and 1 pixel.
+        inside = np.pad(a.segment, a.edge_pad)
+        assert np.all(a.edge_distance[inside] >= np.floor((b.edge_distance[inside] - 1) / np.sqrt(2)))
+
+    target = header_of(nir, NIR_SHAPE)
+    for a, b in zip(project_sources(catalogue, target).sources, project_sources(exact, target).sources):
+        assert np.array_equal(a.coverage, b.coverage)

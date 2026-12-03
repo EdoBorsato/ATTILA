@@ -743,16 +743,35 @@ def edge_distance_map(segment: npt.ArrayLike, pad: int = _EDGE_PAD) -> np.ndarra
     return np.minimum(np.floor(distance), 255).astype(np.uint8)
 
 
-def compute_edge_distances(sources: Sources, pad: int = _EDGE_PAD, force: bool = False) -> int:
+def compute_edge_distances(sources: Sources, pad: int = _EDGE_PAD, force: bool = False,
+                           method: str = 'image', tile: int = 4096) -> int:
     """
     Compute the edge-distance map of every source that has none.
 
-    The map (`edge_distance_map`) depends only on the footprint, so
-    it is computed once and stored in the attributes `edge_distance`
-    and `edge_pad` of the source, and reused by every projection: it
-    lets a projection sample only the target pixels near the edge of
-    the footprint (see `project_segment`). It takes one byte per
-    pixel of the padded box, as much as the footprint.
+    The map depends only on the footprint, so it is computed once and
+    stored in the attributes `edge_distance` and `edge_pad` of the
+    source, and reused by every projection: it lets a projection
+    sample only the target pixels near the edge of the footprint (see
+    `project_segment`). It takes one byte per pixel of the padded box,
+    as much as the footprint.
+
+    A projection only needs the map never to exceed the true distance
+    to the edge: a pixel is spared the sampling when its distance is
+    larger than a margin, so a smaller value only means one more
+    pixel sampled, and the coverage is the same. Two methods:
+
+    - `'segment'`: `edge_distance_map` of every footprint, the
+      Euclidean distance to the nearest pixel of the other kind.
+    - `'image'` (default): all the footprints are painted on one
+      label map of the catalogue and one distance transform is taken,
+      by tiles: every pixel gets the chessboard distance to the
+      nearest pixel that has a 4-neighbour of another label, and each
+      source cuts its box from it. That is never larger than its
+      distance to the nearest pixel of the other kind, and at most
+      about 1.4 times smaller, so a few more pixels along the edges
+      are sampled; for many sources it is several times faster than
+      one transform per footprint. A footprint that overlaps one
+      painted before it gets its own `edge_distance_map`.
 
     Parameters
     ----------
@@ -762,21 +781,94 @@ def compute_edge_distances(sources: Sources, pad: int = _EDGE_PAD, force: bool =
         The margin of the maps, in source pixels.
     force
         If `True` the maps are computed again for every source.
+    method
+        `'image'` or `'segment'`.
+    tile
+        Side of the tiles of the `'image'` method.
 
     Returns
     -------
     int
         The number of maps computed.
     """
-    n = 0
+    todo = [source for source in sources.sources
+            if force or getattr(source, 'edge_distance', None) is None]
 
-    for source in sources.sources:
-        if force or getattr(source, 'edge_distance', None) is None:
+    if method == 'segment':
+        for source in todo:
             source.edge_distance = edge_distance_map(source.segment, pad)
             source.edge_pad = int(pad)
-            n += 1
+        return len(todo)
 
-    return n
+    if method != 'image':
+        raise ValueError(f"method must be 'image' or 'segment', not {method!r}")
+
+    empty = [source for source in todo if source.segment is None or not np.any(source.segment)]
+    for source in empty:
+        source.edge_distance = edge_distance_map(np.zeros((0, 0)) if source.segment is None else source.segment, pad)
+        source.edge_pad = int(pad)
+    todo = [source for source in todo if source.segment is not None and np.any(source.segment)]
+    if not todo:
+        return len(empty)
+
+    # The label map over the padded boxes, plus a margin so that every
+    # cut lies inside it.
+    y0 = min(source.bbox.iymin for source in todo) - pad - 1
+    y1 = max(source.bbox.iymax for source in todo) + pad + 1
+    x0 = min(source.bbox.ixmin for source in todo) - pad - 1
+    x1 = max(source.bbox.ixmax for source in todo) + pad + 1
+
+    labels = np.zeros((y1 - y0, x1 - x0), dtype=np.int32)
+    painted, overlapping = [], []
+    for source in todo:
+        b = source.bbox
+        view = labels[b.iymin - y0:b.iymax - y0, b.ixmin - x0:b.ixmax - x0]
+        segment = np.asarray(source.segment, dtype=bool)
+        if np.any(view[segment]):
+            overlapping.append(source)
+            continue
+        painted.append(source)
+        view[segment] = len(painted)
+
+    # Pixels next to a pixel of another label, on both sides.
+    border = np.zeros(labels.shape, dtype=bool)
+    step = labels[1:] != labels[:-1]
+    border[1:] |= step
+    border[:-1] |= step
+    step = labels[:, 1:] != labels[:, :-1]
+    border[:, 1:] |= step
+    border[:, :-1] |= step
+    del labels, step
+
+    # Chessboard distance to the border, clipped at 255, by tiles with
+    # a margin of 255 (a farther border pixel cannot change the
+    # clipped value).
+    distance = np.empty(border.shape, dtype=np.uint8)
+    margin = 255
+    ny, nx = border.shape
+    for ty in range(0, ny, tile):
+        for tx in range(0, nx, tile):
+            ey, ex = min(ty + tile, ny), min(tx + tile, nx)
+            my0, mx0 = max(ty - margin, 0), max(tx - margin, 0)
+            my1, mx1 = min(ey + margin, ny), min(ex + margin, nx)
+            region = ~border[my0:my1, mx0:mx1]
+            if region.all():
+                distance[ty:ey, tx:ex] = 255
+                continue
+            d = ndimage.distance_transform_cdt(region, metric='chessboard')
+            distance[ty:ey, tx:ex] = np.minimum(d[ty - my0:ey - my0, tx - mx0:ex - mx0], 255)
+    del border
+
+    for source in painted:
+        b = source.bbox
+        source.edge_distance = distance[b.iymin - pad - y0:b.iymax + pad - y0,
+                                        b.ixmin - pad - x0:b.ixmax + pad - x0].copy()
+        source.edge_pad = int(pad)
+    for source in overlapping:
+        source.edge_distance = edge_distance_map(source.segment, pad)
+        source.edge_pad = int(pad)
+
+    return len(todo) + len(empty)
 
 
 def _sample_coverage(segment, box, target_box, s, block_map, edge=None):
