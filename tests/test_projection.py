@@ -15,6 +15,9 @@ from photutils.aperture import BoundingBox
 from attila.multiwavelength.projection import (
     AstrometricPatch,
     GridMap,
+    compute_edge_distances,
+    compute_sky_frames,
+    edge_distance_map,
     project_segment,
     project_sources,
 )
@@ -358,3 +361,193 @@ def test_project_sources(grids):
     assert outside.coverage_lost == 1
     assert outside.area == 0 and outside.segment.size == 0
     assert outside.coverage_area > 0
+
+
+def make_catalogue(wcs, n=40, seed=3):
+    """Return a catalogue of ellipses of various sizes on a grid."""
+    rng = np.random.default_rng(seed)
+
+    sources = []
+    for label in range(1, n + 1):
+        b = float(rng.uniform(3, 40))
+        a = b * float(rng.uniform(1, 3))
+        side = int(2 * a) + 4
+
+        segment = ellipse((side, side), (side // 2, side // 2), a, b, float(rng.uniform(0, 180)))
+        y0, x0 = (int(v) for v in rng.integers(300, 3700 - side, 2))
+
+        source = Source(segment, None, label, int(segment.sum()),
+                        BoundingBox(ixmin=x0, ixmax=x0 + side, iymin=y0, iymax=y0 + side))
+        source.peak = (y0 + side // 2, x0 + side // 2)
+        sources.append(source)
+
+    return Sources(sources, header_of(wcs, VST_SHAPE))
+
+
+def test_sky_frames_are_computed_once_and_reused(grids):
+    vst, nir = grids
+
+    catalogue = make_catalogue(vst)
+
+    assert compute_sky_frames(catalogue) == len(catalogue)
+    frames = [source.sky_frame for source in catalogue.sources]
+
+    # Already there: nothing to do, and a projection does not redo it.
+    assert compute_sky_frames(catalogue) == 0
+    project_sources(catalogue, header_of(nir, NIR_SHAPE))
+    assert all(source.sky_frame is frame for source, frame in zip(catalogue.sources, frames))
+
+    # Slices share the source objects, hence the frames.
+    assert catalogue[5:10].sources[0].sky_frame is frames[5]
+
+    # The frame maps the box centre to the origin of its tangent plane.
+    for source in catalogue.sources:
+        frame = source.sky_frame
+        cx = (source.bbox.ixmin + source.bbox.ixmax - 1) / 2
+        cy = (source.bbox.iymin + source.bbox.iymax - 1) / 2
+
+        assert np.allclose(frame.affine @ [cx, cy, 1.0], 0.0, atol=1e-3)
+        assert frame.residual < 1e-3
+
+
+def test_batched_path_matches_per_source_path(grids):
+    vst, nir = grids
+
+    catalogue = make_catalogue(vst)
+    header_nir = header_of(nir, NIR_SHAPE)
+
+    batched = project_sources(catalogue, header_nir)
+    grid_map = GridMap(vst, nir)
+
+    for original, new in zip(catalogue.sources, batched.sources):
+        box = (original.bbox.iymin, original.bbox.iymax, original.bbox.ixmin, original.bbox.ixmax)
+        single = project_segment(original.segment, box, grid_map)
+
+        assert (new.bbox.iymin, new.bbox.iymax, new.bbox.ixmin, new.bbox.ixmax) == single.box
+        # Samples that sit on a pixel edge may fall on either side.
+        assert np.mean(new.coverage != single.coverage) < 5e-3
+        assert abs(new.coverage.sum() - single.coverage.sum()) <= 0.02 * single.coverage.sum() + 0.1
+
+
+def test_batched_path_with_patches(grids):
+    vst, nir = grids
+
+    catalogue = make_catalogue(vst, n=15)
+
+    patch_from = AstrometricPatch(offset=(0.4, -0.3))
+    patch_to = AstrometricPatch(matrix=[[1.0, 1e-5], [-1e-5, 1.0]], offset=(-1.2, 0.7))
+
+    batched = project_sources(catalogue, header_of(nir, NIR_SHAPE), patch_from=patch_from, patch_to=patch_to)
+    grid_map = GridMap(vst, nir, patch_from, patch_to)
+
+    for original, new in zip(catalogue.sources, batched.sources):
+        box = (original.bbox.iymin, original.bbox.iymax, original.bbox.ixmin, original.bbox.ixmax)
+        single = project_segment(original.segment, box, grid_map)
+
+        assert (new.bbox.iymin, new.bbox.iymax, new.bbox.ixmin, new.bbox.ixmax) == single.box
+        assert np.mean(new.coverage != single.coverage) < 5e-3
+
+
+def test_fallback_when_not_affine(grids):
+    vst, nir = grids
+
+    catalogue = make_catalogue(vst, n=10)
+
+    # A zero tolerance sends every source through the block path,
+    # which must give the same result as the batched path.
+    fast = project_sources(catalogue, header_of(nir, NIR_SHAPE))
+    slow = project_sources(catalogue, header_of(nir, NIR_SHAPE), tolerance=0.0)
+
+    for a, b in zip(fast.sources, slow.sources):
+        assert (a.bbox.iymin, a.bbox.iymax, a.bbox.ixmin, a.bbox.ixmax) == (b.bbox.iymin, b.bbox.iymax, b.bbox.ixmin, b.bbox.ixmax)
+        assert np.mean(a.coverage != b.coverage) < 5e-3
+        assert a.peak == b.peak
+
+
+def test_sources_project_to(grids):
+    vst, nir = grids
+
+    catalogue = make_catalogue(vst, n=8)
+    header_nir = header_of(nir, NIR_SHAPE)
+
+    via_method = catalogue.project_to(header_nir, threshold=0.3)
+    via_function = project_sources(catalogue, header_nir, threshold=0.3)
+
+    for a, b in zip(via_method.sources, via_function.sources):
+        assert np.array_equal(a.segment, b.segment)
+        assert np.array_equal(a.coverage, b.coverage)
+
+
+def irregular(shape, seed):
+    """Return a blob with holes and thin parts, from smoothed noise."""
+    from scipy import ndimage
+
+    rng = np.random.default_rng(seed)
+    field = ndimage.gaussian_filter(rng.normal(size=shape), 4)
+
+    blob = field > 0.02
+    labels, _ = ndimage.label(blob)
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0
+
+    return labels == np.argmax(sizes)
+
+
+@pytest.mark.parametrize('scale, rotation', [(0.339, 3.0), (2.75, 10.0), (0.10, 45.0)])
+def test_edge_sampling_is_exact(scale, rotation):
+    vst = make_wcs(0.20, VST_SHAPE)
+    target = make_wcs(scale, (int(4000 * 0.20 / scale), int(4000 * 0.20 / scale)), rotation_deg=rotation)
+    grid_map = GridMap(vst, target)
+
+    for seed in range(4):
+        segment = irregular((180, 150), seed)
+        box = (1900, 2080, 1950, 2100)
+
+        fast = project_segment(segment, box, grid_map)
+
+        # A map of zeros puts every pixel on the edge: all are sampled.
+        full = project_segment(segment, box, grid_map, edge_distance=np.zeros(segment.shape, np.uint8), edge_pad=0)
+
+        assert fast.box == full.box
+        assert np.array_equal(fast.coverage, full.coverage)
+
+
+def test_edge_distance_map():
+    segment = np.zeros((7, 9), dtype=bool)
+    segment[1:6, 2:8] = True
+
+    distance = edge_distance_map(segment, pad=3)
+
+    assert distance.shape == (13, 15) and distance.dtype == np.uint8
+    # Centre of the 5 x 6 rectangle: 3 pixels from the first one out.
+    assert distance[3 + 3, 3 + 4] == 3
+    # A pixel on the border of the footprint, and one just outside.
+    assert distance[3 + 1, 3 + 2] == 1
+    assert distance[3 + 0, 3 + 2] == 1
+    # Corners of the padded box, far from the footprint.
+    assert distance[0, 0] == int(np.floor(np.hypot(4, 5)))
+
+    assert (edge_distance_map(np.zeros((4, 4)), pad=2) == 255).all()
+
+
+def test_edge_maps_are_cached(grids):
+    vst, nir = grids
+
+    catalogue = make_catalogue(vst, n=12)
+
+    assert compute_edge_distances(catalogue) == 12
+    maps = [source.edge_distance for source in catalogue.sources]
+
+    first = project_sources(catalogue, header_of(nir, NIR_SHAPE))
+    assert compute_edge_distances(catalogue) == 0
+    assert all(source.edge_distance is m for source, m in zip(catalogue.sources, maps))
+
+    # Same result with every pixel sampled.
+    for source in catalogue.sources:
+        source.edge_distance = np.zeros(source.segment.shape, np.uint8)
+        source.edge_pad = 0
+
+    full = project_sources(catalogue, header_of(nir, NIR_SHAPE))
+
+    for a, b in zip(first.sources, full.sources):
+        assert np.array_equal(a.coverage, b.coverage)

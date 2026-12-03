@@ -1561,6 +1561,34 @@ class Sources:
         for source in self.sources:
             source.drop_det_array()
 
+    def project_to(self, header_to: fits.Header, **kwargs) -> "Sources":
+        """
+        Project the footprints onto the pixel grid of another dataset.
+
+        A shortcut for
+        `attila.multiwavelength.projection.project_sources(self,
+        header_to, **kwargs)`, which documents the keyword arguments
+        (astrometric patches, threshold, oversampling, tolerance). The
+        sky frames of the sources are computed on the first call and
+        reused by the next ones.
+
+        Parameters
+        ----------
+        header_to
+            The FITS header of the target grid.
+        **kwargs
+            Passed to `project_sources`.
+
+        Returns
+        -------
+        Sources
+            The projected catalogue, on the target grid.
+        """
+        # Imported here: the projection module imports this one.
+        from attila.multiwavelength.projection import project_sources
+
+        return project_sources(self, header_to, **kwargs)
+
 
 
 from photutils.aperture import BoundingBox

@@ -19,6 +19,12 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   `AstrometricPatch` ties a grid to a reference catalogue (Gaia) with
   a shift or an affine correction of its pixel coordinates, fitted
   on stars, on top of its WCS.
+  The parts of the work that depend only on the source (its sky
+  frame and the distances of its pixels to the edge of the
+  footprint) are computed once and kept in the source, so repeated
+  projections are 2 to 9 times faster than the first version; only
+  the pixels near the edge of a footprint are sampled, with the same
+  result. `Sources.project_to` is a shortcut for `project_sources`.
 
 ## 0.2.0 (19 November 2026)
 

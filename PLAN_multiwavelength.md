@@ -164,22 +164,39 @@ and from it a binary footprint.
 
 The peak, the centroid and the cell are carried along.
 
-Cost: about `k^2` lookups per source pixel, with numpy, plus a few
-WCS calls per source; no image is read. Measured at M2 (VST 0.20" to
-VIRCAM 0.339", one CPU thread, `s = 4`):
+Cost. The work that depends only on the source is done once and
+kept in the source, so repeated projections (onto VIRCAM, back, onto
+a stack grid, in tests) reuse it:
 
-| Footprint (VST pixels) | Time per source |
-| --- | --- |
-| 10^2 | 0.3 ms |
-| 10^3 | 0.5 ms |
-| 10^4 | 5 ms |
-| 10^5 | 35 ms |
-| 10^6 | 0.28 s |
+- the **sky frame** (`compute_sky_frames`): the affine map from the
+  pixels of the source to the tangent plane at the centre of its
+  box, 8 numbers, computed for all the sources with one WCS call;
+- the **map of distances to the edge** of the footprint
+  (`compute_edge_distances`), one byte per pixel of the box padded
+  by 8 pixels, as much as the footprint itself.
 
-A catalogue of 5000 sources of 100 to 20 000 pixels takes 5.5 s,
-1.1 ms per source. Below about 10^3 pixels the time is set by the WCS
-calls; one affine map per HEALPix cell, shared by its sources, would
-remove most of it if the full mosaic needs it.
+A projection then fits the map from the tangent plane to the target
+grid for all the sources with one WCS call, maps the centre of every
+target pixel, and samples `s x s` points only in the pixels near the
+edge of the footprint; the pixels wholly inside or outside are set
+from their centre. The result is identical to sampling every pixel
+(tested). Sources whose map is not affine within the tolerance fall
+back on the block-by-block path with the full WCS.
+
+Measured on 3 December 2026 (VST 0.20" to VIRCAM 0.339", one CPU
+thread, `s = 4`), against the first version of M2:
+
+| Footprints (VST pixels) | First version, per projection | Preparation, once | Per projection |
+| --- | --- | --- | --- |
+| 100-300 | 0.31 ms | 0.10 ms | 0.14 ms |
+| 100-20 000 (median 1500) | 1.37 ms | 0.58 ms | 0.25 ms |
+| 5000-50 000 | 5.7 ms | 2.5 ms | 0.71 ms |
+| 10^5-10^6 | 147 ms | 82 ms | 16 ms |
+
+Even the first projection, preparation included, is faster than the
+first version. A catalogue like the Hydra mosaic (about 8 x 10^5
+sources, mostly small) takes a few minutes per projection on one
+thread, and runs in parallel per cell.
 
 Checks that must hold (unit tests):
 
@@ -190,7 +207,8 @@ Checks that must hold (unit tests):
 | Rotated or rescaled grid | `C` agrees with `reproject_exact` applied to `S` as a float image, within the sampling error. |
 | A to B and back, with B coarser | Area conserved; detail lost, as expected. |
 
-`project_sources(sources, target)` returns a new `Sources` on the
+`project_sources(sources, target)`, or `sources.project_to(header)`,
+returns a new `Sources` on the
 target grid: the same labels and `cell_id`, an attribute giving the
 origin, the binary footprint as `segment`, the coverage kept as an
 extra array. Everything downstream (`get_data` with `same_grid=True`,
