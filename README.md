@@ -14,7 +14,10 @@ This repository is under active development.
 ## Processing flow
 
 1. **Field** (`attila.field`): load the images and noise maps of every
-   band; attach distance, redshift and zero points. The PSF of an
+   band; attach distance, redshift and zero points. The images of
+   one camera on one pixel grid are a `Dataset`, which also holds the
+   recipe of its detection array; a field has one and can be given
+   more. The PSF of an
    image (`Image.build_psf`, `attila.field.psf`) and the correction
    that ties its pixel grid to a reference catalogue
    (`attila.field.astrometry`) are described here too.
@@ -22,8 +25,9 @@ This repository is under active development.
    of the bands into tiles, the HEALPix cells of a given order. The
    data of a tile are always cut out on the native pixel grid, as the
    bounding box of the cell plus a margin (`attila.tiling.tiles`).
-3. **Combine** (`attila.pipelines.combine`): per tile, compute
-   `(g + r) / sqrt(noise_g^2 + noise_r^2)` and smooth it with a
+3. **Combine** (`attila.pipelines.combine`): per tile, compute the
+   signal-to-noise ratio of the summed bands of the dataset,
+   `(g + r) / sqrt(noise_g^2 + noise_r^2)`, and smooth it with a
    Gaussian kernel. This is done when the tile is detected, so only
    the cutouts being worked on are in memory.
 4. **Detect** (`attila.pipelines.detect`,
@@ -50,9 +54,9 @@ onto the other grid (`Sources.project_to`,
 
 | Path | Lines | Content |
 | --- | ---: | --- |
-| `attila/pipelines.py` | 911 | Template of the three pipeline stages: `combine`, `detect`, `deblend`. |
+| `attila/pipelines.py` | 1004 | Template of the three pipeline stages: `combine`, `detect`, `deblend`. |
 | `attila/attila_logger.py` | 26 | Package logger (console and `example.log`). |
-| `attila/field/field.py` | 672 | `Field`, `Image`, `MultibandImage`. |
+| `attila/field/field.py` | 1121 | `Field`, `Dataset`, `Image`, `MultibandImage`. |
 | `attila/field/psf.py` | 485 | PSFs of the images: `build_epsf`, FWHM, profile, `match_psfs`, `write_psf`. |
 | `attila/field/astrometry.py` | 421 | `AstrometricPatch`, `GridMap`: corrections of a pixel grid and maps between grids. |
 | `attila/tiling/tilingrid.py` | 829 | `Tiling` (HEALPix cells), `guess_order`. |
@@ -225,6 +229,25 @@ props.functions = [props.label, props.flux_projected,
 table = props.detection_properties().properties
 ```
 
+The images of the other camera can also be part of the same field,
+as a second dataset that is detected on its own pixels and on the
+same tiling, so that its sources carry the same cell identifiers:
+
+```python
+from attila.field.field import Dataset
+
+field.add_dataset(Dataset(
+    "nir", [image_J, image_Ks],              # `Image` objects, one grid
+    zero_points={"J": 28.0, "Ks": 27.5},
+    filters=["2MASS.J", "2MASS.Ks"],         # curves in synphot_filters/
+    detection={"bands": ["J", "Ks"], "sigma": 0.6 * u.arcsec},
+))
+
+nir = field.select("nir")                    # the field of that dataset
+detected = pipelines.detect(*pipelines.combine(nir, tiling))
+# written to ./output/nir/detection/...
+```
+
 `attila.field.astrometry.AstrometricPatch` ties a grid to a reference
 catalogue before the projection, `attila.field.psf.match_psfs` gives
 the kernels for `Properties.aperture_correction`, and
@@ -232,10 +255,10 @@ the kernels for `Properties.aperture_correction`, and
 
 ## Profiling
 
-`profiling/profile_detection_pipeline.py` imports a driver script and
-runs its stages under `cProfile`. It also times the deblending of
-individual sources, which the multiprocessing pool hides from the
-profiler.
+`profiling/profile_detection_pipeline.py` runs the three stages under
+`cProfile` and records their wall time and peak memory. By default
+the stages are those of `attila/pipelines.py`; `--pipeline` takes a
+driver script that defines its own.
 
 ```bash
 # Central 6000 x 6000 pixels, a few minutes.

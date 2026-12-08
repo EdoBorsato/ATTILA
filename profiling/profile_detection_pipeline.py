@@ -1,18 +1,21 @@
 """
 Profile the ATTILA detection pipeline stage by stage.
 
-The production pipeline lives outside the repository, in a driver
-script such as
-`$SUNRISE_DATA/sunrise_Hydra_mosaic/S/core/detection_pipeline_A_mag_correct_time.py`,
-which defines three stage functions (`combine`, `detect`, `deblend`)
-and two per-source deblending callables. This harness imports that
-script as a module (its `__main__` guard keeps it from running), then
-executes the same stages in the same order, wrapping each one in
-`cProfile` and recording its wall time and the peak resident memory.
+By default the stages of the package are profiled
+(`attila/pipelines.py`: `combine`, `detect`, `deblend`). `--pipeline`
+takes instead a driver script that defines its own three stage
+functions; with `--deblend-funcs` it also names the per-source
+deblending callables of a driver written for ATTILA 0.1.0, whose
+`deblend` takes one of them. The harness imports the script as a
+module (its `__main__` guard keeps it from running), then executes
+the stages in order, wrapping each one in `cProfile` and recording
+its wall time and the peak resident memory.
 
-Three things are measured that the driver's own timers cannot give:
+Function-level attribution inside each stage (`*.prof`, `*.txt`) is
+always measured. With `--deblend-funcs` two more things are, which
+the timers of such a driver cannot give:
 
-1. Function-level attribution inside each stage (`*.prof`, `*.txt`).
+1. (as above)
 2. The serial cost of deblending as a function of source size
    (`deblend_per_source.csv`). The pipeline deblends in a
    `multiprocessing.Pool`, where `cProfile` only sees the parent
@@ -70,9 +73,7 @@ SUNRISE_DATA = Path(
 )
 MOSAIC_S = SUNRISE_DATA / "sunrise_Hydra_mosaic" / "S"
 
-DEFAULT_PIPELINE = str(
-    MOSAIC_S / "core" / "detection_pipeline_A_mag_correct_time.py"
-)
+DEFAULT_PIPELINE = str(REPO_ROOT / "attila" / "pipelines.py")
 DEFAULT_DATA = str(MOSAIC_S / "data" / "S_core_cutout")
 
 
@@ -126,9 +127,12 @@ def parse_args():
     )
     parser.add_argument(
         "--deblend-funcs",
-        default="photutils_deblend_source_1,photutils_deblend_source_2",
+        default="",
         help="Comma-separated names of the per-source deblending "
-             "callables defined in the driver script.",
+             "callables defined in a 0.1.0 driver script, for example "
+             "'photutils_deblend_source_1,photutils_deblend_source_2'. "
+             "Empty: the deblend stage is run as the pipeline defines "
+             "it.",
     )
     parser.add_argument(
         "--deblend-sample", type=int, default=300,
@@ -138,7 +142,7 @@ def parse_args():
     )
     parser.add_argument(
         "--skip-pool-deblend", action="store_true",
-        help="Skip the driver's own multiprocessing deblend stage.",
+        help="Skip the deblend stage of the pipeline.",
     )
     parser.add_argument(
         "--top", type=int, default=35,
@@ -483,7 +487,10 @@ def main():
     sources, ext, field, tiling, threshold, nconn = profiler.run(
         "detect", pipeline.detect, det_dict, field, tiling
     )
-    extra["n_sources"] = len(sources)
+    # The stage hands over the table, not the sources, when it
+    # writes a catalogue file.
+    properties = getattr(sources, "properties", None)
+    extra["n_sources"] = len(sources) if properties is None else len(properties)
 
     debfuncs = [
         getattr(pipeline, name)
@@ -517,6 +524,15 @@ def main():
                 sources, ext, field, tiling, threshold, nconn,
                 debfunc.__name__, debfunc=debfunc,
             )
+
+    if not debfuncs and not args.skip_pool_deblend:
+        deblended = profiler.run(
+            "deblend", pipeline.deblend,
+            sources, ext, field, tiling, threshold, nconn,
+        )
+        properties = getattr(deblended, "properties", None)
+        if properties is not None:
+            extra["n_deblended"] = len(properties)
 
     summary = {
         "pipeline": args.pipeline,

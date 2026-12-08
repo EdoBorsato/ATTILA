@@ -132,6 +132,12 @@ A `Dataset` groups the images of one camera on one grid:
 `Field` gains a mapping of datasets. The current constructor stays
 and builds one dataset, so existing scripts run unchanged.
 
+As implemented (8 December 2026): the dataset built by the
+constructor is named `'main'` and keeps the detection band `'gr'`;
+`Field.select(name)` returns the field of a dataset, which the
+stages, `Extinction` and `Properties` take as any field; the dataset
+also names its filter curves (`filters`), needed by the extinction.
+
 The detection array of a dataset generalises `_snr_smoothed`: the
 S/N of the sum of its bands, `sum(d_i) / sqrt(sum(n_i^2))`, smoothed
 with a kernel whose width is given in arcsec. Inside one dataset the
@@ -361,7 +367,7 @@ affected.
 | Milestone | Content | Done when |
 | --- | --- | --- |
 | M0 | Inventory of the VIRCAM data (§2b): bands, pixel scale, PSF, units, weight maps and their conversion to RMS, how the background was subtracted, coverage of the Hydra fields. Relative astrometry against the VST with Gaia stars. | The overlap, the noise model and the offset are known. |
-| M1 | `Dataset`, detection array per dataset with the kernel in arcsec. VIRCAM detected alone with `detect_in_cells` on the tiling of the VST. | A VIRCAM catalogue whose `cell_id` matches the VST one. |
+| M1 | `Dataset`, detection array per dataset with the kernel in arcsec. VIRCAM detected alone with `detect_in_cells` on the tiling of the VST. | A VIRCAM catalogue whose `cell_id` matches the VST one. **Code done 8 December 2026**: `Dataset`, `Field.add_dataset`, `Field.select` in `attila/field/field.py`, the stages on a dataset, tests in `tests/test_field.py` (a second synthetic dataset detected on the tiling of the first). The VIRCAM run is still to do. |
 | M2 | Projection (4.2) with its unit tests and a timing; astrometric patch. | **Done 3 December 2026**: `attila/tiling/projection.py` (first written as `attila/multiwavelength/projection.py`), 13 tests in `tests/test_projection.py`, timing in 4.2. |
 | M3 | Modes A and B, pairing (4.3), forced measurements, their outputs (4.6). | Recovered fraction versus surface brightness on the Hydra overlap. |
 | M4 | Mode C and its outputs. | Catalogue of confirmed footprints, with the classes of the groups. |

@@ -1,1 +1,1 @@
-"""Images of the observed field, their PSFs and their astrometry."""
+"""Images of the observed field, their datasets, PSFs and astrometry."""

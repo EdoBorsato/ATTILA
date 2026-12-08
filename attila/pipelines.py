@@ -4,9 +4,9 @@ Template of the three stages of the ATTILA detection pipeline.
 The module chains the building blocks of the package into three
 functions, each taking the output of the previous one:
 
-1. `combine` defines the detection array: the g + r signal-to-noise
-   map of the field, smoothed with a Gaussian kernel. It is computed
-   tile by tile, when the tile is detected.
+1. `combine` defines the detection array: the signal-to-noise map of
+   the summed bands of the field (g + r), smoothed with a Gaussian
+   kernel. It is computed tile by tile, when the tile is detected.
 2. `detect` segments the detection array tile by tile, on the HEALPix
    cells of the tiling, assigns every source to the cell of its peak,
    computes the Galactic extinction and the photometric properties of
@@ -21,12 +21,19 @@ The stages work cell by cell and hand over a catalogue file, not the
 sources: the data in memory are those of the tiles being processed,
 whatever the size of the field.
 
-The functions are a reference implementation: the field must have the
-bands `'g'` and `'r'` on the same pixel grid, the parameters of the
+The stages work on one dataset, a set of images on one pixel grid
+(`attila.field.field.Dataset`): the one of the field or, for a field
+with several, the one chosen with `Field.select`. The dataset gives
+the bands that are summed and can give the width of the kernel on the
+sky; its catalogues are written to `./output/` for the main dataset
+and to `./output/<name>/` for the others.
+
+The functions are a reference implementation: the parameters of the
 detection (kernel width, threshold, minimum area, deblending levels)
-are keyword arguments whose defaults are those of the template, and
-the output is written to `./output/`, relative to the current working
-directory.
+are keyword arguments whose defaults are those of the template, the
+extinction is computed for the bands g and r with the SDSS filter
+curves unless the dataset names its own, and the output folder is
+relative to the current working directory.
 """
 
 from attila.field.field import Field
@@ -142,20 +149,81 @@ def _pack_record(pack_file, sources):
     }
 
 
+# Filter curves of the template, for a dataset of the bands g and r.
+_TEMPLATE_FILTERS = {'g': 'SLOAN_SDSS.g', 'r': 'SLOAN_SDSS.r'}
+
+
+def _output_root(field):
+    """
+    Return the folder the stages write in for the dataset of a field.
+
+    Parameters
+    ----------
+    field : Field
+        The field given to the stage.
+
+    Returns
+    -------
+    str
+        `./output` for the main dataset and `./output/<name>` for the
+        others, so that the catalogues of the datasets do not mix.
+    """
+    name = field.dataset.name
+
+    return './output' if name == field.main_dataset else f'./output/{name}'
+
+
+def _extinction_filters(field):
+    """
+    Return the filter curves used for the extinction of a field.
+
+    Parameters
+    ----------
+    field : Field
+        The field given to the stage.
+
+    Returns
+    -------
+    list of str
+        The filters of the dataset (`Dataset.filters`) or, for bands
+        named g and r, the SDSS curves of the template.
+
+    Raises
+    ------
+    ValueError
+        If the dataset gives no filters and has other bands.
+    """
+    dataset = field.dataset
+
+    if dataset.filters is not None:
+        return list(dataset.filters)
+
+    if any(band not in _TEMPLATE_FILTERS for band in field.bands):
+        raise ValueError(
+            f"The dataset '{dataset.name}' has the bands {field.bands}: give the names of "
+            "their filter curves in `Dataset.filters`."
+        )
+
+    return [_TEMPLATE_FILTERS[band] for band in field.bands]
+
+
 def combine(field: Field, tiling: Tiling, sigma: float = 2.0, n_workers: int = 4, lazy: bool = True):
     """
-    Define the smoothed g + r signal-to-noise detection array.
+    Define the smoothed signal-to-noise detection array of the field.
 
-    For a box of the image, the cutouts of the g and r images and of
-    their noise maps are combined into the signal-to-noise ratio of
-    the summed image,
+    For a box of the image, the cutouts of the images and of the
+    noise maps of the dataset of the field (`Field.dataset`) are
+    combined into the signal-to-noise ratio of their sum
+    (`Dataset.signal_to_noise`); for a field with the bands g and r,
 
         S/N = (g + r) / sqrt(noise_g^2 + noise_r^2)
 
     which is then smoothed with a Gaussian kernel
     (`attila.utils.image_utils.gaussian_smooth`, which ignores the
-    invalid pixels) to enhance faint extended sources. The g and r
-    images must share the same pixel grid.
+    invalid pixels) to enhance faint extended sources. The bands that
+    are summed, their weights and the width of the kernel on the sky
+    are the detection recipe of the dataset; by default all its bands
+    are summed with weight 1.
 
     By default the array is not computed here: a
     `LazyDetectionArray` is returned, which computes the piece that
@@ -166,22 +234,30 @@ def combine(field: Field, tiling: Tiling, sigma: float = 2.0, n_workers: int = 4
     its values are those of the array smoothed in one piece: the
     detection array does not depend on the tiling.
 
-    The detection array is registered in the tiling as a new band named
-    `'gr'`, with the header of the g image. This creates a new `Tiling`
-    object with the same order and margin and remakes its tiles; the
-    tiling given in input is not modified.
+    The detection array is registered in the tiling as a new band,
+    the detection band of the dataset (`'gr'` for a field with the
+    bands g and r), with the header of the first band that is summed.
+    This creates a new `Tiling` object with the same order and margin
+    and remakes its tiles; the tiling given in input is not modified.
+    The tiling can be that of another dataset, on another pixel
+    grid: the bands of this dataset are then registered too, the
+    cells kept are those covered by both, and the sources get the
+    cell identifiers of that tiling.
 
     Parameters
     ----------
     field
-        The field with the images and the noise maps of the bands
-        `'g'` and `'r'`, in counts.
+        The field with the images and the noise maps, in counts: a
+        field with one dataset, or the field of one dataset
+        (`Field.select`).
     tiling
         The tiling of the field. Only its definition (headers, order,
         margin, selection of the cells) is used: the tiles are remade
-        when the `'gr'` band is added.
+        when the detection band is added.
     sigma
-        The standard deviation of the Gaussian kernel in pixels.
+        The standard deviation of the Gaussian kernel in pixels. It
+        is used when the detection recipe of the dataset gives no
+        width on the sky.
     n_workers
         The number of threads, used only if `lazy` is `False`.
     lazy
@@ -194,74 +270,88 @@ def combine(field: Field, tiling: Tiling, sigma: float = 2.0, n_workers: int = 4
     -------
     output_detarray_dict : dict
         The detection array, as
-        `{'gr': {'detection_array': array}}`, with the lazy or the
-        full array. It has the shape of the g image, axis order
+        `{band: {'detection_array': array}}` with the detection band
+        of the dataset, with the lazy or the full array. It has the
+        shape of the images, axis order
         (y, x), and is in units of sigma (dimensionless
         signal-to-noise).
     field : Field
         The input field, unchanged.
     tiling : Tiling
-        The new tiling, with the additional band `'gr'`.
+        The new tiling, with the detection band added.
     """
 
     attila_logger.logger.info("starting the preprocessing to compute the desired detection array")
 
-    tiling = tiling.add_band('gr', field.multibandimages.property_dict('header')['g'])
+    dataset = field.dataset
+    images = dataset.images
 
-    images = field.multibandimages
+    # The bands that are summed and the name of the detection band.
+    bands = dataset.detection['bands']
+    det_band = dataset.detection_band
 
-    input_dict = {band: {'data': images[band].data, 'noise': images[band].noise} for band in ('g', 'r')}
+    # The width given on the sky by the dataset comes first.
+    sigma = dataset.sigma_pixels(default=sigma)
+
+    # A dataset detected on the tiling of another one: its bands are
+    # registered first, with their own grid.
+    for band in bands:
+        if band not in tiling.header_dict:
+            tiling = tiling.add_band(band, images[band].header)
+
+    tiling = tiling.add_band(det_band, images[bands[0]].header)
+
+    input_dict = {band: {'data': images[band].data, 'noise': images[band].noise} for band in bands}
 
     # Smoothing function: a Gaussian with a sigma of `sigma` pixels.
     smooth = partial(gaussian_smooth, sigma=sigma)
 
     def piece(box):
         """Compute the detection array on a box of the image."""
-        # Cutouts of the data and noise of the two bands on the box.
+        # Cutouts of the data and noise of the bands on the box.
         combine_tile = tiling.get_box_data(box, BaseTile, input_dict)
 
-        data_g, data_r, noise_g, noise_r = (
-            np.asarray(combine_tile.data2D[band][name], dtype=np.float32)
-            for name in ('data', 'noise') for band in ('g', 'r')
+        data, noise = (
+            {band: np.asarray(combine_tile.data2D[band][name], dtype=np.float32) for band in bands}
+            for name in ('data', 'noise')
         )
 
-        # Sum of the two bands over its noise, added in quadrature.
-        with np.errstate(divide='ignore', invalid='ignore'):
-            snr = (data_g + data_r) / np.sqrt(noise_g**2 + noise_r**2)
+        # Sum of the bands over its noise, added in quadrature.
+        snr = dataset.signal_to_noise(data, noise)
 
         convolve_tile = ConvolutionTile(
             shape=combine_tile.shape,
             overlap=combine_tile.overlap,
-            bands=['gr'],
+            bands=[det_band],
             index=combine_tile.index
         )
 
-        # The S/N tile inherits the WCS of the g-band cutout.
+        # The S/N tile inherits the WCS of the cutout of the first band.
         convolve_tile.add_data(
-            band = 'gr',
+            band = det_band,
             key = 'detection_array',
             arr = snr,
-            reg = combine_tile.reg['g']['data']
+            reg = combine_tile.reg[bands[0]]['data']
         )
 
         convolve_tile.apply_convolution_function(
-            band = 'gr',
+            band = det_band,
             convolution_function = smooth
         )
 
-        return convolve_tile.data2D['gr']['detection_array'].astype(np.float32, copy=False)
+        return convolve_tile.data2D[det_band]['detection_array'].astype(np.float32, copy=False)
 
     # Half-size of the kernel: the margin that makes the smoothed
     # values independent of the box.
     detection_array = LazyDetectionArray(
-        shape = images['g'].data.shape,
+        shape = dataset.shape,
         function = piece,
         margin = int(np.ceil(4 * sigma)) + 1
     )
 
     if not lazy:
         output_detarray_dict = {
-            'gr': {
+            det_band: {
                 'detection_array': np.zeros(detection_array.shape, dtype=np.float32),
             }
         }
@@ -271,13 +361,13 @@ def combine(field: Field, tiling: Tiling, sigma: float = 2.0, n_workers: int = 4
             convolve_tile = tiling.get_tile_data(
                 index = i,
                 Tile = ConvolutionTile,
-                input_dict = {'gr': {'detection_array': detection_array}},
+                input_dict = {det_band: {'detection_array': detection_array}},
                 margin_pixels = 0
             )
 
             tiling.tile_to_mosaic(
                 tile = convolve_tile,
-                band = 'gr',
+                band = det_band,
                 output_dict = output_detarray_dict
             )
 
@@ -285,7 +375,7 @@ def combine(field: Field, tiling: Tiling, sigma: float = 2.0, n_workers: int = 4
             list(tqdm(pool.imap(run, range(len(tiling.cell_ids))), total=len(tiling.cell_ids)))
 
     else:
-        output_detarray_dict = {'gr': {'detection_array': detection_array}}
+        output_detarray_dict = {det_band: {'detection_array': detection_array}}
 
     attila_logger.logger.info("Convolution and combination done.")
 
@@ -356,14 +446,14 @@ def detect(
     ----------
     output_detarray_dict
         The detection array, as
-        `{'gr': {'detection_array': array}}`, as returned by
-        `combine`.
+        `{band: {'detection_array': array}}`, as returned by
+        `combine`. Its key is the detection band.
     field
         The field with the images of the bands, in counts. It must
         have the attribute `zpt` required by `Properties`.
     tiling
-        The tiling returned by `combine`, which includes the band
-        `'gr'`.
+        The tiling returned by `combine`, which includes the
+        detection band.
     threshold
         The detection threshold, in units of sigma.
     nconn
@@ -413,6 +503,9 @@ def detect(
 
     attila_logger.logger.info(f"The detection will done with: nconn = {nconn} and threshold = {threshold}")
 
+    # The detection band is the one `combine` registered.
+    det_band = next(iter(output_detarray_dict))
+
     # Touching segments are merged, so that a group of connected
     # detected pixels is one source whatever the tile it is seen in.
     detection_function = partial(
@@ -434,20 +527,20 @@ def detect(
     ext = Extinction(
         field = field,
         extinction_map_name = 'sfd',
-        bands=['SLOAN_SDSS.g', 'SLOAN_SDSS.r'],
+        bands = _extinction_filters(field),
         )
 
     ext.compute_extinction_from_tiling(coord_list=extinction_tiling.centres,
                                     regions=extinction_tiling.polygons)
 
     images = field.multibandimages
-    header = tiling.header_dict['gr']
+    header = tiling.header_dict[det_band]
 
     same_grid = _same_grid(images, header, WCS(header))
 
     measure = partial(_measure_sources, field=field, ext=ext, same_grid=same_grid, order=tiling.order)
 
-    output = f'./output/detection/{threshold}_{nconn}'
+    output = f'{_output_root(field)}/detection/{threshold}_{nconn}'
     os.makedirs(path.join(output, 'cells' if packed else 'sources'), exist_ok=True)
 
     tables, kept, packs = [], [], []
@@ -485,9 +578,9 @@ def detect(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         detect_in_cells(
-            det_arr = output_detarray_dict['gr']['detection_array'],
+            det_arr = output_detarray_dict[det_band]['detection_array'],
             tiling = tiling,
-            band = 'gr',
+            band = det_band,
             detection_function = detection_function,
             n_workers = n_workers,
             threshold = threshold,
@@ -679,7 +772,7 @@ def _deblend_catalogue(
     header = fits.Header.fromfile(catalogue['header'])
 
     if output is None:
-        output = f'./output/deblend/{threshold}_{nconn}_{nlevels}'
+        output = f'{_output_root(field)}/deblend/{threshold}_{nconn}_{nlevels}'
 
     os.makedirs(path.join(output, 'cells'), exist_ok=True)
 
@@ -768,7 +861,7 @@ def _deblend_sources(
     attila_logger.logger.info("deblending the data...")
 
     if output is None:
-        output = f'./output/deblend/{threshold}_{nconn}_{nlevels}'
+        output = f'{_output_root(field)}/deblend/{threshold}_{nconn}_{nlevels}'
 
     # The largest sources take most of the time: they are handed out
     # first, one at a time, so that none of them starts late or waits

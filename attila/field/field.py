@@ -8,10 +8,18 @@ scale and, when known, PSF) and the bands are collected in a
 `MultibandImage`. The same classes are used for the cutouts made
 around tiles and sources.
 
+The images of one camera, on one pixel grid, form a `Dataset`, which
+also says how its detection array is built. A `Field` holds one
+dataset by default and more when images of other cameras are added
+(`Field.add_dataset`); `Field.select` gives the field of one of
+them, which is what the stages of the pipeline work on.
+
 The other modules of this sub-package describe the images further:
 `attila.field.psf` builds, measures and matches their PSFs, and
 `attila.field.astrometry` ties their pixel grids to each other.
 """
+import copy
+
 import numpy as np
 
 from astropy.wcs import WCS
@@ -96,6 +104,12 @@ class Field:
     angular_scale_dict : dict
         For every band, the physical scale in kpc / arcsec, set by
         `compute_physical`.
+    datasets : dict
+        The datasets of the field by name, see `Dataset`. The first
+        one, `'main'`, holds the images read by the constructor.
+    dataset : Dataset
+        The dataset whose images are in `multibandimages`: `'main'`,
+        or the one chosen with `select`.
     """
     
 
@@ -232,6 +246,124 @@ class Field:
         self.redshift = self.distance.to(cu.redshift, cu.redshift_distance(cosmology, kind='comoving', zmax=1000))
 
         self.angular_scale_dict = {band: (1/self.cosmology.arcsec_per_kpc_proper(self.redshift)) for band in self.bands}
+
+    # Name of the dataset built from the images of the constructor.
+    main_dataset = 'main'
+
+    @property
+    def datasets(self) -> Dict[str, "Dataset"]:
+        """
+        The datasets of the field, by name.
+
+        The dataset `'main'` is built at the first access from the
+        images read by the constructor. Its detection band is named
+        after its bands alone (`'gr'` for g and r), as in the fields
+        without datasets.
+
+        Raises
+        ------
+        ValueError
+            If the images read by the constructor do not share one
+            pixel grid: they are then not one dataset.
+        """
+        if getattr(self, '_datasets', None) is None:
+            main = Dataset(
+                self.main_dataset,
+                self.multibandimages,
+                detection={'band': ''.join(self.bands)},
+            )
+
+            self._datasets = {self.main_dataset: main}
+            self._selected = self.main_dataset
+
+        return self._datasets
+
+    @property
+    def dataset(self) -> "Dataset":
+        """
+        The dataset whose images are in `multibandimages`.
+
+        The zero points of a dataset that has none are those of the
+        field (the attribute `zpt`), when they are set.
+        """
+        dataset = self.datasets[self._selected]
+
+        if dataset.zero_points is None and hasattr(self, 'zpt'):
+            dataset.zero_points = self.zpt
+
+        return dataset
+
+    def add_dataset(self, dataset: "Dataset") -> None:
+        """
+        Add the images of another camera to the field.
+
+        The images, bands and zero points of the field itself do not
+        change: `select` gives the field of the new dataset.
+
+        Parameters
+        ----------
+        dataset
+            The dataset to add.
+
+        Raises
+        ------
+        ValueError
+            If the field already has a dataset with that name.
+        """
+        if dataset.name in self.datasets:
+            raise ValueError(f"The field already has a dataset named '{dataset.name}'")
+
+        self._datasets[dataset.name] = dataset
+
+    def select(self, name: str) -> "Field":
+        """
+        Return the field of one dataset.
+
+        The result is a `Field` whose `bands`, `multibandimages` and
+        `zpt` are those of the dataset, with the distance and the
+        cosmology of this field. The images and the datasets are
+        shared, not copied. The stages of the pipeline, `Extinction`
+        and `Properties` take it as any other field.
+
+        Parameters
+        ----------
+        name
+            The name of the dataset.
+
+        Returns
+        -------
+        Field
+            The field of the dataset.
+
+        Raises
+        ------
+        KeyError
+            If the field has no dataset with that name.
+        """
+        if name not in self.datasets:
+            raise KeyError(f"The field has no dataset named '{name}': it has {list(self.datasets)}")
+
+        dataset = self._datasets[name]
+
+        field = copy.copy(self)
+
+        field._selected = name
+        field.bands = list(dataset.bands)
+        field.multibandimages = dataset.images
+
+        if dataset.zero_points is not None:
+            field.zpt = dataset.zero_points
+        elif name != self._selected and hasattr(field, 'zpt'):
+            # The zero points of another dataset do not apply.
+            del field.zpt
+
+        if hasattr(self, 'angular_scale_dict'):
+            # The physical scale is the same for every band.
+            scale = next(iter(self.angular_scale_dict.values()))
+
+            field.angular_scale_dict = {band: scale for band in field.bands}
+
+        return field
         
 
 class Image:
@@ -670,3 +802,320 @@ class MultibandImage:
 
     
         
+
+class Dataset:
+    """
+    The images of one camera, which share one pixel grid and units.
+
+    A dataset is the unit on which the images are worked on: the
+    detection, the deblending and the measurements run on one dataset
+    at a time, on its own pixels, and the results of several datasets
+    are combined afterwards as sources (`Sources.project_to`). The
+    VST g and r images are one dataset, the near-infrared J and Ks
+    images of another camera a second one.
+
+    The dataset also holds the recipe of its detection array: the
+    signal-to-noise ratio of the weighted sum of some of its bands,
+
+        S/N = sum(w_i d_i) / sqrt(sum(w_i^2 n_i^2))
+
+    smoothed with a Gaussian kernel whose width is given on the sky,
+    so that the recipe does not depend on the pixel scale.
+
+    Attributes
+    ----------
+    name : str
+        The name of the dataset, for example `'vst'` or `'nir'`.
+    images : MultibandImage
+        The images of the bands.
+    bands : list of str
+        The names of the bands.
+    header : astropy.io.fits.Header
+        The header of the grid, that of the first band.
+    wcs : astropy.wcs.WCS
+        The WCS of the grid.
+    pixel_scale : astropy.units.Quantity
+        The pixel scale of the grid, in arcsec / pixel.
+    shape : tuple of int
+        The shape of the images, (ny, nx).
+    zero_points : dict or None
+        The zero point of every band, in magnitudes.
+    units : str or dict
+        The units of the images, one for all the bands or one per
+        band. They are recorded, not used.
+    filters : list of str or None
+        The names of the filter curves of the bands, in the order of
+        `bands`, as `Extinction` wants them (for example
+        `'SLOAN_SDSS.g'`).
+    detection : dict
+        The recipe of the detection array, with the keys `'bands'`
+        (the bands that are summed), `'weights'` (one per band),
+        `'sigma'` (the standard deviation of the smoothing kernel as
+        an angle, or None) and `'band'` (the name of the detection
+        band in the tiling).
+    """
+
+    def __init__(
+            self,
+            name: str,
+            images: "MultibandImage",
+            zero_points: Optional[Dict[str, float]] = None,
+            units: Union[str, Dict[str, str]] = 'counts',
+            psf_fwhm: Optional[Dict[str, float]] = None,
+            filters: Optional[List[str]] = None,
+            detection: Optional[Dict] = None,
+            tolerance: float = 1e-3,
+        ) -> None:
+        """
+        Group images on one grid and set the detection recipe.
+
+        Parameters
+        ----------
+        name
+            The name of the dataset.
+        images
+            The images of the bands, or a list of `Image`.
+        zero_points
+            The zero point of every band, in magnitudes.
+        units
+            The units of the images, see the attribute.
+        psf_fwhm
+            The FWHM of the PSF of the bands, in arcsec. For the
+            bands that are not given it is measured on the PSF of the
+            image, see the property `psf_fwhm`.
+        filters
+            The names of the filter curves of the bands, see the
+            attribute.
+        detection
+            The recipe of the detection array; any of its keys can be
+            left out. By default all the bands are summed with weight
+            1, the width of the kernel is left to the stage that
+            smooths (`'sigma'` is None) and the detection band is
+            named `'<name>:<bands>'`, for example `'nir:JKs'`. The
+            weights are a dictionary by band or a sequence in the
+            order of the bands.
+        tolerance
+            The largest difference, in pixels, between the positions
+            that two bands give to the same point of the sky.
+
+        Raises
+        ------
+        ValueError
+            If the dataset has no image, if the images do not share
+            one pixel grid, or if the recipe names a band that the
+            dataset does not have, a weight for only some of its
+            bands or a width that is not an angle.
+        """
+        if not isinstance(images, MultibandImage):
+            images = MultibandImage(list(images))
+
+        if len(images.bands) == 0:
+            raise ValueError("A dataset needs at least one image")
+
+        self.name = name
+        self.images = images
+        self.bands = list(images.bands)
+
+        first = images[self.bands[0]]
+
+        _check_same_grid(list(images), tolerance)
+
+        self.header = first.header
+        self.wcs = first.wcs
+        self.pixel_scale = first.pixel_scale
+        self.shape = tuple(first.data.shape)
+
+        self.zero_points = zero_points
+        self.units = units
+        self.filters = filters
+
+        self._psf_fwhm = dict(psf_fwhm or {})
+
+        self.detection = self._detection_recipe(detection or {})
+
+    def __repr__(self) -> str:
+        return f"Dataset('{self.name}', bands={self.bands}, shape={self.shape})"
+
+    def _detection_recipe(self, detection: Dict) -> Dict:
+        """Complete and check the recipe of the detection array."""
+        unknown = set(detection) - {'bands', 'weights', 'sigma', 'band'}
+
+        if unknown:
+            raise ValueError(f"Unknown keys in the detection recipe: {sorted(unknown)}")
+
+        bands = list(detection.get('bands') or self.bands)
+
+        missing = [band for band in bands if band not in self.bands]
+
+        if missing:
+            raise ValueError(f"The dataset '{self.name}' has no band {missing}")
+
+        weights = detection.get('weights')
+
+        if weights is None:
+            weights = {band: 1.0 for band in bands}
+        elif not isinstance(weights, dict):
+            if len(weights) != len(bands):
+                raise ValueError("The detection recipe needs one weight per band")
+
+            weights = dict(zip(bands, weights))
+        elif set(weights) != set(bands):
+            raise ValueError("The detection recipe needs one weight per band")
+
+        sigma = detection.get('sigma')
+
+        if sigma is not None:
+            try:
+                sigma = u.Quantity(sigma).to(u.arcsec)
+            except u.UnitConversionError:
+                raise ValueError("The width of the detection kernel must be an angle, for example 0.4 * u.arcsec")
+
+        return {
+            'bands': bands,
+            'weights': {band: float(weights[band]) for band in bands},
+            'sigma': sigma,
+            'band': detection.get('band') or f"{self.name}:{''.join(bands)}",
+        }
+
+    @property
+    def detection_band(self) -> str:
+        """The name of the detection band of the dataset in a tiling."""
+        return self.detection['band']
+
+    @property
+    def psf_fwhm(self) -> Dict[str, Optional[float]]:
+        """
+        The FWHM of the PSF of every band, in arcsec.
+
+        The values given at construction are returned as they are.
+        For the other bands the FWHM is measured on the PSF of the
+        image (`Image.psf`, see `attila.field.psf.psf_fwhm`); it is
+        None for the bands that have no PSF.
+        """
+        from attila.field.psf import psf_fwhm
+
+        fwhm = {}
+
+        for band in self.bands:
+            image = self.images[band]
+
+            if band in self._psf_fwhm:
+                fwhm[band] = self._psf_fwhm[band]
+            elif getattr(image, 'psf', None) is not None:
+                scale = u.Quantity(image.pixel_scale).value / image.psf_oversampling
+
+                fwhm[band] = float(psf_fwhm(image.psf) * scale)
+            else:
+                fwhm[band] = None
+
+        return fwhm
+
+    def sigma_pixels(self, default: Optional[float] = None) -> Optional[float]:
+        """
+        Return the width of the detection kernel in pixels.
+
+        Parameters
+        ----------
+        default
+            The value returned when the recipe gives no width, in
+            pixels.
+
+        Returns
+        -------
+        float or None
+            The standard deviation of the kernel in pixels of the
+            grid of the dataset.
+        """
+        sigma = self.detection['sigma']
+
+        if sigma is None:
+            return default
+
+        return float(sigma.to_value(u.arcsec) / u.Quantity(self.pixel_scale).value)
+
+    def signal_to_noise(self, data: Dict[str, np.ndarray], noise: Dict[str, np.ndarray]) -> np.ndarray:
+        """
+        Return the signal-to-noise ratio of the weighted sum of the bands.
+
+        This is the detection array of the dataset before smoothing:
+        `sum(w_i d_i) / sqrt(sum(w_i^2 n_i^2))` over the bands of the
+        recipe. Where the noise is zero or a value is not finite the
+        result is not finite.
+
+        Parameters
+        ----------
+        data
+            The data of the bands of the recipe, on the same pixels:
+            the full images or the same cutout of each.
+        noise
+            The RMS noise maps, as `data`.
+
+        Returns
+        -------
+        numpy.ndarray
+            The signal-to-noise ratio, with the shape of the inputs.
+        """
+        weights = self.detection['weights']
+
+        signal, variance = None, None
+
+        for band in self.detection['bands']:
+            weight = weights[band]
+
+            # A weight of 1 leaves the arrays as they are.
+            term = data[band] if weight == 1 else weight * data[band]
+            sigma = noise[band] if weight == 1 else weight * noise[band]
+
+            signal = term if signal is None else signal + term
+            variance = sigma**2 if variance is None else variance + sigma**2
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return signal / np.sqrt(variance)
+
+
+def _check_same_grid(images: List["Image"], tolerance: float = 1e-3) -> None:
+    """
+    Check that images share one pixel grid.
+
+    The shapes must be equal, and the corners and the centre of the
+    first image must fall on the same pixels of the others.
+
+    Parameters
+    ----------
+    images
+        The images to compare.
+    tolerance
+        The largest accepted difference, in pixels.
+
+    Raises
+    ------
+    ValueError
+        If an image has another shape or another grid.
+    """
+    first = images[0]
+
+    ny, nx = first.data.shape
+
+    x = np.array([0, nx - 1, 0, nx - 1, (nx - 1) / 2])
+    y = np.array([0, 0, ny - 1, ny - 1, (ny - 1) / 2])
+
+    sky = first.wcs.pixel_to_world(x, y)
+
+    for image in images[1:]:
+        if tuple(image.data.shape) != (ny, nx):
+            raise ValueError(
+                f"The bands '{first.band}' and '{image.band}' do not share one pixel grid: "
+                f"their shapes are {(ny, nx)} and {tuple(image.data.shape)}. "
+                "Images on different grids are different datasets."
+            )
+
+        x_other, y_other = image.wcs.world_to_pixel(sky)
+
+        shift = float(np.max(np.hypot(x_other - x, y_other - y)))
+
+        if not shift <= tolerance:
+            raise ValueError(
+                f"The bands '{first.band}' and '{image.band}' do not share one pixel grid: "
+                f"the same sky positions are up to {shift:.3g} pixels apart. "
+                "Images on different grids are different datasets."
+            )

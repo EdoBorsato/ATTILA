@@ -151,15 +151,22 @@ Measured on the central 6000 x 6000 pixels of the Hydra mosaic.
   across RA = 0.
 - Driver scripts written for 0.1.0 or 0.2.0 (rectangular `Tiling`,
   `HealpixTiling`, `attila.multiwavelength`) do not run on the
-  restructured package; `CHANGELOG.md` lists the new names. The
-  drivers next to the data and the profiling harness's default
-  `--pipeline` were not updated (the disk was not connected): the
-  harness was only changed to build the HEALPix tiling.
+  restructured package; `CHANGELOG.md` lists the new names. Updated
+  so far: the profiling harness (it profiles the stages of the
+  package by default, checked on a synthetic field) and
+  `mtobjects/core/detection_pipeline.py` (not run: its images were
+  not at hand). The drivers next to the data on the external disk
+  are still to update.
 - `Sources.catalogue` is a path relative to the folder the stage
   ran in (`./output/...`).
 - With `packed=False` the sources are deblended in memory and their
   children do not carry `cell_id`, nor the table the HEALPix
   columns.
+- Datasets: `Dataset.units` is recorded and not used (the
+  measurements assume counts and one zero point per band);
+  `synphot_filters/` has no near-infrared curves, so a NIR dataset
+  cannot be measured by `detect` until they are added; the stages
+  were run on a second dataset only with synthetic images.
 - `Image.build_psf` copies the whole image as 64-bit floats
   (`build_epsf`); on a full mosaic give it a crop.
 

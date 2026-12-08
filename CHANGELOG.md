@@ -4,6 +4,31 @@
 
 Minor additions on the 0.2 line, on the way to 1.0.0.
 
+- **Datasets** (`attila.field.field.Dataset`, milestone M1 of
+  `PLAN_multiwavelength.md`). A dataset groups the images of one
+  camera on one pixel grid (checked at construction) with their zero
+  points, units, PSF widths, filter curves and the recipe of their
+  detection array: the bands that are summed, their weights and the
+  width of the smoothing kernel in arcsec.
+  - `Field.datasets`, `Field.dataset`, `Field.add_dataset` and
+    `Field.select(name)`, which returns the field of one dataset. A
+    field built as before has one dataset, `'main'`, and its
+    catalogues are unchanged.
+  - `pipelines.combine` builds the detection array from the recipe of
+    the dataset (`Dataset.signal_to_noise`, `Dataset.sigma_pixels`)
+    and registers it as the detection band of the dataset (`'gr'` as
+    before for the main one, `'<name>:<bands>'` for the others). It
+    accepts the tiling of another dataset, so that the sources of
+    both carry the same cell identifiers.
+  - `pipelines.detect` and `deblend` write the catalogues of the
+    other datasets in `./output/<name>/`, and take the filter curves
+    of the extinction from `Dataset.filters`.
+  - Changed: `combine` sums all the bands of the field. A field with
+    bands other than g and r was summed over g and r only; give
+    `detection={'bands': ['g', 'r']}` to a `Dataset` to keep that.
+  - Not done yet: the run on the VIRCAM images (the data were not at
+    hand) and the NIR filter curves in `synphot_filters/`.
+
 - **Restructuring: one design.** What 0.2.0 and 0.2.1 added next to
   the original modules now takes the place of what it replaces, in
   the original layout. The catalogues are unchanged (identical
@@ -51,7 +76,8 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   - Tests of the tiling, the tiles, the detection by cells and the
     three stages on a synthetic field (`tests/`).
   - The profiling harness builds the HEALPix tiling (`--order`,
-    `--margin-arcmin`).
+    `--margin-arcmin`) and profiles the stages of the package by
+    default; a driver script is given with `--pipeline`.
 
 - `Extinction`: when `extinction_maps_folder` is not given, the dust
   maps are read from the `data_dir` of the `dustmaps` configuration
