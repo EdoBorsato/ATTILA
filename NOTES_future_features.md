@@ -5,6 +5,11 @@ interbars work.
 
 ## 1. HATS tiling (Hierarchical Adaptive Tiling Scheme)
 
+Status, December 2026: the HEALPix cells, the ownership by peak and
+the native pixels per band are in the package
+(`attila/tiling/tilingrid.py`, which no longer has the rectangles).
+MOCs, adaptive splitting and the Parquet output are still ideas.
+
 Replace the RA/Dec-rectangle tiling (`tiling/tilingrid.py`) with HEALPix
 cells, keeping the same interface (`centres`, `polygons`,
 `get_tile_data`, `tile_to_mosaic`) so the detection / deblend pipelines

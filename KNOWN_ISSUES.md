@@ -14,17 +14,6 @@ with a small test; everything else comes from static reading.
   sources not much larger than the PSF a 2D convolution would differ.
   Fits made before this version were not convolved at all: the
   kernel was ignored.
-- **Negative S/N is clipped** (`combine`). The mosaic starts at zero
-  and tiles are merged with `np.maximum`, so the detection array has
-  no negative values. Probably harmless for detection; it matters for
-  anything that uses `det_arr` statistics.
-- **Tiles ignore cos(Dec)** (`_make_grid_tiling`). Polygons and grid
-  steps are in RA/Dec coordinate degrees, while `Cutout2D` reads the
-  tile size as a true sky angle. At Dec = -27 deg a cutout spans
-  about 13% more RA than its polygon, so tiles overlap by roughly
-  2 arcmin more than `overlap_sky` in RA, and the polygons used for
-  the extinction lookup and for `plot_tiles` do not match the
-  cutouts. No coverage is lost.
 - **`Properties.area` uses the first band's pixel scale** for all
   bands.
 - **Counts or counts per second, and the magnitude system**, are not
@@ -38,11 +27,6 @@ with a small test; everything else comes from static reading.
 
 ## 2. Open: code that cannot run as written
 
-- `remove_overlap` (`BaseTile`): slices by `overlap` as pixels while
-  `Tiling` passes degrees, and shrinks both axes whatever the
-  directions.
-- `Tiling.make_tiles` with a list of tile shapes: the setter and
-  `_make_sparse_tiling` now accept it, `make_tiles` still refuses it.
 - `Image.cutout`: keeps the parent header next to the cutout WCS.
 - `combine_sources`: overlapping footprints are summed into labels
   that belong to no source.
@@ -59,8 +43,6 @@ with a small test; everything else comes from static reading.
   image, `load_results()[band]['model']` is the AstroPhot model.
   `Ellipse_isophote.sample_isophotes` and `AperturePhotometry` need
   the first layout, `Ellipse_isophote._plot` the second.
-- **`_combine_labels`** equals `np.maximum` (every branch takes the
-  maximum) and is applied through `np.vectorize`.
 - **Cosmology.** `Field.compute_physical` reads the distance as
   comoving and uses the angular-diameter (proper) scale, chosen to
   match the NED calculator.
@@ -83,11 +65,10 @@ with a small test; everything else comes from static reading.
 
 Measured on the central 6000 x 6000 pixels of the Hydra mosaic.
 
-- `detect` + properties on a rectangular tiling: 10 s go into
-  `np.vectorize(_combine_labels)`. The per-source WCS constructions
-  that took about half of the time were removed in 0.2.0.
-- `combine`: the FFT convolution per tile and reading the images from
-  the SSD dominate.
+- The per-source WCS constructions that took about half of the
+  time of `detect` were removed in 0.2.0.
+- `combine`: the smoothing of the cutouts and reading the images
+  from the SSD dominate.
 - Deblending: ten very large sources took 86% of the time (one of
   6.5 Mpx took 40%), because photutils floods the whole source
   again for every rejected peak. `LocalWatershedDeblender` (0.2.0)
@@ -107,13 +88,13 @@ Measured on the central 6000 x 6000 pixels of the Hydra mosaic.
   deblender does the same. Which sources are affected was not
   checked.
 - Deblending stage on the Hydra S mosaic, 8 processes, fast
-  deblender in both cases. Sources given as objects (rectangular
-  tilings, or `packed=False`): 145 s, 5.9 GB at peak, 81923 files
-  and 530 MB on disk. Streaming from the catalogue file (HEALPix):
+  deblender in both cases. Sources given as objects
+  (`packed=False`): 145 s, 5.9 GB at peak, 81923 files
+  and 530 MB on disk. Streaming from the catalogue file (the default):
   26 s, 2.0 GB, 99 files and 51 MB. The two tables are identical
   (27307 sources). The wall time is set by the largest source.
 
-## 5. Open: HEALPix tiling (0.2.0)
+## 5. Open: HEALPix tiling
 
 - Memory on the Hydra S mosaic (21112 x 14611 pixels, images
   memory-mapped): the detection alone peaks 0.5 GB above the bare
@@ -124,7 +105,7 @@ Measured on the central 6000 x 6000 pixels of the Hydra mosaic.
 - Speed on the same field, detection, measurements and saving:
   100 s with one worker, 27 s with 8 processes. The cutouts of the
   cells overlap, so part of the smoothing is computed more than
-  once; `_combine_healpix(lazy=False)` computes the array once and
+  once; `combine(lazy=False)` computes the array once and
   keeps it in memory. The measurements only run in parallel with
   `backend='processes'`.
 - The r image of the Hydra S mosaic has 80 pixels with values up to
@@ -168,6 +149,19 @@ Measured on the central 6000 x 6000 pixels of the Hydra mosaic.
   tiles did not cover (102 sources only in the new catalogue).
 - The cell polygons are in (RA, Dec) degrees and are not handled
   across RA = 0.
+- Driver scripts written for 0.1.0 or 0.2.0 (rectangular `Tiling`,
+  `HealpixTiling`, `attila.multiwavelength`) do not run on the
+  restructured package; `CHANGELOG.md` lists the new names. The
+  drivers next to the data and the profiling harness's default
+  `--pipeline` were not updated (the disk was not connected): the
+  harness was only changed to build the HEALPix tiling.
+- `Sources.catalogue` is a path relative to the folder the stage
+  ran in (`./output/...`).
+- With `packed=False` the sources are deblended in memory and their
+  children do not carry `cell_id`, nor the table the HEALPix
+  columns.
+- `Image.build_psf` copies the whole image as 64-bit floats
+  (`build_epsf`); on a full mosaic give it a crop.
 
 ## 6. Open: comparison scripts (`mtobjects/core`, not tracked)
 

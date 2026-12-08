@@ -328,10 +328,23 @@ with the catalogue, as `write_catalogue` does now.
 | --- | --- |
 | `Dataset`, `Field` with datasets | `attila/field/field.py` |
 | Detection array of a dataset (generalised `_snr_smoothed`, kernel in arcsec) | `attila/pipelines.py` |
-| Local affine map, `project_segment`, `project_sources` | new `attila/multiwavelength/projection.py` |
-| Pairing and groups | new `attila/multiwavelength/association.py` |
-| Mode D (resampling, S/N combination, renormalisation) | new `attila/multiwavelength/stacking.py` |
+| Astrometric patch, map between grids | `attila/field/astrometry.py` |
+| PSFs and matching kernels | `attila/field/psf.py` |
+| `project_segment`, `project_sources` (`Sources.project_to`) | `attila/tiling/projection.py` |
+| Photometry of projected footprints (`Properties`) | `attila/properties/photometry.py` |
+| Pairing and groups | new `attila/tiling/association.py` |
+| Mode D (resampling, S/N combination, renormalisation) | new `attila/detection/stacking.py` |
 | Drivers of modes A to D | `attila/pipelines.py` |
+
+Changed on 8 December 2026: the first pieces were written in a
+separate `attila/multiwavelength/` sub-package. They were moved into
+the sub-packages of the original design (field, tiling, detection,
+properties), and the pieces still to write follow the same rule: a
+piece goes where the object it works on lives. The file references of
+§3.1 are those of 3 December; `healpix.py` is now
+`attila/tiling/tilingrid.py` (the tiling) and
+`attila/detection/detection.py` (`detect_in_cells`,
+`LazyDetectionArray`).
 
 Dependencies: the projection, the pairing and mode D with nearest
 resampling need only `numpy`, `astropy` and `astropy-healpix`, which
@@ -349,12 +362,12 @@ affected.
 | --- | --- | --- |
 | M0 | Inventory of the VIRCAM data (§2b): bands, pixel scale, PSF, units, weight maps and their conversion to RMS, how the background was subtracted, coverage of the Hydra fields. Relative astrometry against the VST with Gaia stars. | The overlap, the noise model and the offset are known. |
 | M1 | `Dataset`, detection array per dataset with the kernel in arcsec. VIRCAM detected alone with `detect_in_cells` on the tiling of the VST. | A VIRCAM catalogue whose `cell_id` matches the VST one. |
-| M2 | Projection (4.2) with its unit tests and a timing; astrometric patch. | **Done 3 December 2026**: `attila/multiwavelength/projection.py`, 13 tests in `tests/test_projection.py`, timing in 4.2. |
+| M2 | Projection (4.2) with its unit tests and a timing; astrometric patch. | **Done 3 December 2026**: `attila/tiling/projection.py` (first written as `attila/multiwavelength/projection.py`), 13 tests in `tests/test_projection.py`, timing in 4.2. |
 | M3 | Modes A and B, pairing (4.3), forced measurements, their outputs (4.6). | Recovered fraction versus surface brightness on the Hydra overlap. |
 | M4 | Mode C and its outputs. | Catalogue of confirmed footprints, with the classes of the groups. |
 | M5 | Mode D: reference grid and resampling as parameters, nearest by default; both S/N combinations. | Stacked detection, compared with C. |
 | M6 | Documentation, CHANGELOG, tests. | Release 0.2.1. |
-| M7 | PSF matching, once the projection works. Whether it enters 0.2.1 or follows is decided then. | Colours inside footprints no longer flagged. **Started 3 December 2026**: `attila/multiwavelength/psf.py`, tests in `tests/test_psf.py`; the PSF of the VIRCAM H image and the matching kernels were built. Segment aperture corrections and coverage-weighted photometry of projected sources: `attila/multiwavelength/photometry.py`, tests in `tests/test_photometry.py`. Still to do: apply the kernels in modes C and D. |
+| M7 | PSF matching, once the projection works. Whether it enters 0.2.1 or follows is decided then. | Colours inside footprints no longer flagged. **Started 3 December 2026**: `attila/field/psf.py`, tests in `tests/test_psf.py`; the PSF of the VIRCAM H image and the matching kernels were built. Segment aperture corrections and coverage-weighted photometry of projected sources: `attila/properties/photometry.py`, tests in `tests/test_photometry.py`. Still to do: apply the kernels in modes C and D. |
 
 ## 6. Risks
 

@@ -4,8 +4,8 @@ Detection, deblending and fitting of low-surface-brightness galaxies in
 wide-field, multi-band imaging.
 
 The package takes a set of co-registered images with their noise maps,
-splits the sky into tiles, builds a signal-to-noise detection image,
-segments it, measures the detected sources and deblends them. Selected
+splits the sky into HEALPix tiles, builds a signal-to-noise detection
+image, segments it, measures the detected sources and deblends them. Selected
 sources can then be modelled in 2D with AstroPhot and analysed with
 isophotes, curves of growth and 1D Sersic fits.
 
@@ -14,21 +14,23 @@ This repository is under active development.
 ## Processing flow
 
 1. **Field** (`attila.field`): load the images and noise maps of every
-   band; attach distance, redshift and zero points.
-2. **Tiling**: split the common footprint of the bands into tiles,
-   either HEALPix cells (`attila.tiling.healpix`) or overlapping
-   RA/Dec rectangles (`attila.tiling.tilingrid`). The data of a tile
-   are always cut out on the native pixel grid.
+   band; attach distance, redshift and zero points. The PSF of an
+   image (`Image.build_psf`, `attila.field.psf`) and the correction
+   that ties its pixel grid to a reference catalogue
+   (`attila.field.astrometry`) are described here too.
+2. **Tiling** (`attila.tiling.tilingrid`): split the common footprint
+   of the bands into tiles, the HEALPix cells of a given order. The
+   data of a tile are always cut out on the native pixel grid, as the
+   bounding box of the cell plus a margin (`attila.tiling.tiles`).
 3. **Combine** (`attila.pipelines.combine`): per tile, compute
    `(g + r) / sqrt(noise_g^2 + noise_r^2)` and smooth it with a
-   Gaussian kernel. With HEALPix cells this is done when the cell is
-   detected, so only the cutouts being worked on are in memory; with
-   rectangles the result is written into a full detection array.
-4. **Detect** (`attila.pipelines.detect`): segment each tile with
+   Gaussian kernel. This is done when the tile is detected, so only
+   the cutouts being worked on are in memory.
+4. **Detect** (`attila.pipelines.detect`,
+   `attila.detection.detection`): segment each tile with
    `photutils.segmentation.detect_sources` and store one `Source` per
-   segment. With HEALPix cells a source belongs to the cell that
-   contains its peak; with rectangles the tile labels are merged and
-   the mosaic is relabelled.
+   segment. A source belongs to the cell that contains its peak;
+   nothing is stitched.
 5. **Measure** (`attila.properties`): Galactic extinction (SFD map,
    G23 curve, synphot filters), magnitudes, surface brightnesses and
    centroids, written to `properties.csv`.
@@ -38,39 +40,49 @@ This repository is under active development.
    models of a target and its neighbours, isophotes on the partial
    residuals, curves of growth and 1D Sersic MCMC.
 
+Across datasets (images of another camera, on another pixel grid)
+nothing is resampled: the footprints of the sources are projected
+onto the other grid (`Sources.project_to`,
+`attila.tiling.projection`) and measured there with `Properties`
+(`attila.properties.photometry`).
+
 ## Repository layout
 
 | Path | Lines | Content |
 | --- | ---: | --- |
-| `attila/pipelines.py` | 470 | Template of the three pipeline stages: `combine`, `detect`, `deblend`. |
+| `attila/pipelines.py` | 911 | Template of the three pipeline stages: `combine`, `detect`, `deblend`. |
 | `attila/attila_logger.py` | 26 | Package logger (console and `example.log`). |
-| `attila/field/field.py` | 481 | `Field`, `Image`, `MultibandImage`. |
-| `attila/tiling/tilingrid.py` | 1015 | `Tiling`, grid and sparse tile builders, `guess_shape`. |
-| `attila/tiling/healpix.py` | 982 | `HealpixTiling`, `detect_in_cells`: HEALPix tiles, no stitching. |
-| `attila/tiling/tiles.py` | 473 | `BaseTile`, `ConvolutionTile`, `DetectionTile`. |
-| `attila/tiling/sources.py` | 1377 | `Source`, `Sources`, flat file layout, zstd compression. |
+| `attila/field/field.py` | 672 | `Field`, `Image`, `MultibandImage`. |
+| `attila/field/psf.py` | 485 | PSFs of the images: `build_epsf`, FWHM, profile, `match_psfs`, `write_psf`. |
+| `attila/field/astrometry.py` | 421 | `AstrometricPatch`, `GridMap`: corrections of a pixel grid and maps between grids. |
+| `attila/tiling/tilingrid.py` | 829 | `Tiling` (HEALPix cells), `guess_order`. |
+| `attila/tiling/tiles.py` | 745 | `BaseTile`, `ConvolutionTile`, `DetectionTile`: the data of one cell. |
+| `attila/tiling/sources.py` | 1852 | `Source`, `Sources`, packed catalogues, flat file layout, zstd compression. |
+| `attila/tiling/projection.py` | 1128 | Projection of the footprints onto another pixel grid (`project_sources`). |
 | `attila/tiling/sources_dev.py` | 12 | Deprecated alias of `sources.py`, kept for old scripts. |
-| `attila/detection/detection.py` | 163 | `segment`. |
-| `attila/deblending/deblending.py` | 280 | `deblend`, `LocalWatershedDeblender` (photutils deblender with a local watershed). |
-| `tests/` | | Checks against photutils (`pytest tests`). |
-| `attila/properties/extinction.py` | 325 | `Extinction`. |
-| `attila/properties/properties.py` | 781 | `Properties`. |
-| `attila/utils/image_utils.py` | 205 | Unit conversions and small array helpers. |
+| `attila/detection/detection.py` | 863 | `segment`, `detect_in_cells`, `LazyDetectionArray`: detection by cell ownership. |
+| `attila/deblending/deblending.py` | 302 | `deblend`, `LocalWatershedDeblender` (photutils deblender with a local watershed). |
+| `tests/` |  | Checks on synthetic fields and against photutils (`pytest tests`). |
+| `attila/properties/extinction.py` | 363 | `Extinction`. |
+| `attila/properties/properties.py` | 1080 | `Properties`. |
+| `attila/properties/photometry.py` | 528 | Photometry of projected footprints, segment aperture corrections. |
+| `attila/utils/image_utils.py` | 279 | Unit conversions and small array helpers. |
 | `attila/packing/packing.py` | 457 | `Packing`: rectangle packing of source cutouts. |
 | `attila/packing/interactive.py` | 453 | `InteractivePlotter`: visual classification of UDG candidates. |
-| `attila/fitting/deblend_2D.py` | 1499 | AstroPhot wrappers, `AP_deblend`, model editing widgets. |
+| `attila/fitting/deblend_2D.py` | 1512 | AstroPhot wrappers, `AP_deblend`, model editing widgets. |
 | `attila/fitting/isophote.py` | 867 | `Ellipse_isophote`, `IsophotesAnalysis`. |
 | `attila/fitting/COG.py` | 398 | `COG`, `AperturePhotometry`. |
-| `attila/fitting/profiles.py` | 649 | 1D Sersic + sky likelihood and emcee fit (`FitProfile`). |
-| `attila/interactive/fitprep.py` | 1061 | `PlotTarget`, `PlotApModel`. |
-| `attila/interactive/masking_segment.py` | 830 | Interactive mask and segment editors. |
+| `attila/fitting/profiles.py` | 730 | 1D Sersic + sky likelihood and emcee fit (`FitProfile`). |
+| `attila/interactive/fitprep.py` | 1062 | `PlotTarget`, `PlotApModel`. |
+| `attila/interactive/masking_segment.py` | 831 | Interactive mask and segment editors. |
 | `attila/interactive/profile_masking.py` | 156 | Interactive masking of 1D profiles. |
-| `profiling/` | | Profiling harness for the detection pipeline. |
-| `synphot_filters/` | | DECam, SDSS and Gaia filter transmission curves. |
-| `NOTES_future_features.md` | | Design notes: HEALPix tiling, model-based deblending. |
-| `PLAN_0.3.0.md` | | Proposal for version 0.3.0: scene modelling with scarlet2. |
-| `CHANGELOG.md` | | What changed in each version. |
-| `KNOWN_ISSUES.md` | | Open bugs and inconsistencies, and what was fixed. |
+| `profiling/` |  | Profiling harness for the detection pipeline. |
+| `synphot_filters/` |  | DECam, SDSS and Gaia filter transmission curves. |
+| `NOTES_future_features.md` |  | Design notes: HEALPix tiling, model-based deblending. |
+| `PLAN_multiwavelength.md` |  | Plan of the work across datasets (0.2.1). |
+| `PLAN_0.3.0.md` |  | Proposal for version 0.3.0: scene modelling with scarlet2. |
+| `CHANGELOG.md` |  | What changed in each version. |
+| `KNOWN_ISSUES.md` |  | Open bugs and inconsistencies, and what was fixed. |
 
 Not tracked: `dustmaps/` (SFD maps, 129 MB, if kept in the
 repository), `attila.zip` (old
@@ -131,25 +143,24 @@ The detection pipeline uses `numpy`, `scipy`, `astropy`, `photutils`,
 
 The fitting and interactive modules also use `astrophot`, `emcee`,
 `corner`, `ipywidgets`, `rasterio` and `rpack`; `compress` /
-`decompress` in `attila/tiling/sources.py` use `zstandard`. All of
+`decompress` and the packed catalogues in `attila/tiling/sources.py`
+use `zstandard`; the tiling uses `astropy-healpix`. All of
 them are installed by the commands above.
 
 ## Running the detection pipeline
-
-With HEALPix tiles:
 
 ```python
 from astropy import units as u
 
 from attila import pipelines
 from attila.field.field import Field
-from attila.tiling.healpix import HealpixTiling
+from attila.tiling.tilingrid import Tiling
 
 field = Field({"g": "path/prefix_g", "r": "path/prefix_r"})
 field.zpt = {"g": 30.0, "r": 30.0}
 
 # Order 9 cells are 6.9 arcmin wide, order 10 cells 3.4 arcmin.
-tiling = HealpixTiling(
+tiling = Tiling(
     field.multibandimages.property_dict("header"),
     order=9,
     margin_sky=1 * u.arcmin,
@@ -161,9 +172,12 @@ sources = pipelines.deblend(
 )
 ```
 
-The catalogue does not depend on the order or on the margin: a source
+The sources do not depend on the order or on the margin: a source
 larger than a cell is detected whole and assigned to the cell of its
-peak, stored in the column `healpix_cell`.
+peak, stored in the column `healpix_cell`. `guess_order` gives the
+order for a wanted tile area, and
+`Tiling(..., grid_type="sparse", centres=...)` keeps only the cells
+that contain given positions.
 
 The stages work cell by cell and keep nothing in memory: `sources`
 holds the table (`sources.properties`) and the path of the file that
@@ -179,22 +193,42 @@ deblended = Sources.load_light("output/deblend/1_100_10")
 
 The pipeline is driven by a script that lives next to the data and
 defines the stages with the parameters of that data set. It expects
-`<prefix>_<band>_data.fits` and `<prefix>_<band>_noise.fits`, a saved
-`Tiling`, the `synphot_filters/` folder (by default the one at the
-repository root) and the dust maps (see Installation).
-`attila/pipelines.py` is the
-in-package template of such a script:
+`<prefix>_<band>_data.fits` and `<prefix>_<band>_noise.fits`, the
+`synphot_filters/` folder (by default the one at the repository root)
+and the dust maps (see Installation). `attila/pipelines.py` is the
+in-package template of such a script; its parameters are keyword
+arguments:
 
 ```python
-from attila import pipelines
-
-sources = pipelines.deblend(
-    *pipelines.detect(*pipelines.combine(field, tiling))
-)
+combined = pipelines.combine(field, tiling, sigma=2.0)
+detected = pipelines.detect(*combined, threshold=1, nconn=100)
+sources = pipelines.deblend(*detected, nlevels=10, contrast=1 / 8)
 ```
 
-Tile shapes and overlaps are sky angles, stored in degrees. Images
-are in counts with one zero point per band (`field.zpt`).
+Images are in counts with one zero point per band (`field.zpt`).
+
+## Working across datasets
+
+A catalogue detected on one pixel grid is measured on the images of
+another camera without resampling them:
+
+```python
+from attila.properties.properties import Properties
+
+# The footprints on the grid of the other field, with the fraction
+# of every pixel they cover.
+projected = deblended.project_to(other_field.multibandimages["H"].header)
+
+props = Properties(projected, other_field)
+props.functions = [props.label, props.flux_projected,
+                   props.flux_projected_err, props.frac_bad]
+table = props.detection_properties().properties
+```
+
+`attila.field.astrometry.AstrometricPatch` ties a grid to a reference
+catalogue before the projection, `attila.field.psf.match_psfs` gives
+the kernels for `Properties.aperture_correction`, and
+`Image.build_psf` builds the PSF that the fits use.
 
 ## Profiling
 
@@ -206,7 +240,7 @@ profiler.
 ```bash
 # Central 6000 x 6000 pixels, a few minutes.
 python profiling/profile_detection_pipeline.py --crop 6000 \
-    --tile-arcmin 8
+    --order 10
 
 # Full mosaic, wall times and memory only.
 python profiling/profile_detection_pipeline.py --no-cprofile

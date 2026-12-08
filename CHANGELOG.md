@@ -4,13 +4,63 @@
 
 Minor additions on the 0.2 line, on the way to 1.0.0.
 
+- **Restructuring: one design.** What 0.2.0 and 0.2.1 added next to
+  the original modules now takes the place of what it replaces, in
+  the original layout. The catalogues are unchanged (identical
+  tables, footprints, cells and peaks on a synthetic field). Scripts
+  need the new names:
+
+  | Before | Now |
+  | --- | --- |
+  | `attila.tiling.healpix.HealpixTiling` | `attila.tiling.tilingrid.Tiling` |
+  | `attila.tiling.tilingrid.Tiling` (RA/Dec rectangles), `guess_shape` | removed; `guess_order` gives the order for a tile area |
+  | `attila.tiling.healpix.detect_in_cells`, `LazyDetectionArray` | `attila.detection.detection` |
+  | `pipelines._combine_healpix`, `_detect_healpix`, `_deblend_healpix` | `pipelines.combine`, `detect`, `deblend`, with the same keyword arguments |
+  | `attila.multiwavelength.projection` | `attila.tiling.projection`; `AstrometricPatch` and `GridMap` in `attila.field.astrometry` |
+  | `attila.multiwavelength.psf` | `attila.field.psf` |
+  | `attila.multiwavelength.photometry` | `attila.properties.photometry` |
+
+  - `Tiling(header_dict, order, margin_sky, grid_type, centres)`:
+    the order and the margin stand for the tile shape and the
+    overlap; `grid_type='sparse'` keeps the cells that contain
+    `centres`. `get_box_data` returns any pixel box as a tile.
+    Removed with the rectangles: the stitching of the tile
+    segmentations (`_combine_labels`, `combine_func`), the grid and
+    sparse builders, `wcs_intersection`.
+  - Tiles are cells: `BaseTile` has `cell_id`, `inner_box` and
+    `outer_box`, and `remove_overlap()` crops the margin.
+    `DetectionTile` turns its segments into sources (`to_source`,
+    `touches_border`, `overlaps_cell`, `segment_pixel`, `label_at`);
+    `detect_in_cells` works through it.
+  - `Source(cell_id=..., peak=...)` and `Sources.catalogue` are
+    attributes that always exist (None when not set).
+  - `pipelines.detect(threshold=1, nconn=100, ...)` and
+    `pipelines.deblend(nlevels=10, contrast=1/8, ...)`: the values
+    of the template are keyword arguments. `deblend` reads the
+    catalogue file when there is one and deblends in memory
+    otherwise.
+  - `Image.psf`, `Image.psf_oversampling` and `Image.build_psf`: the
+    PSF stays with the image and its cutouts, and `AP_initialize`
+    uses it when no `psf_path` is given.
+  - `Properties` measures projected sources: `flux_projected`,
+    `flux_projected_err`, `flux_binary`, `area_coverage`,
+    `frac_bad`, `coverage_lost` and `aperture_correction`, set up
+    with `background`, `correlation`, `bad_value` and `kernels`.
+  - `ConvolutionTile.apply_convolution_function` keeps the WCS of the
+    detection array (it was replaced by None).
+  - Tests of the tiling, the tiles, the detection by cells and the
+    three stages on a synthetic field (`tests/`).
+  - The profiling harness builds the HEALPix tiling (`--order`,
+    `--margin-arcmin`).
+
 - `Extinction`: when `extinction_maps_folder` is not given, the dust
   maps are read from the `data_dir` of the `dustmaps` configuration
   (`~/.dustmapsrc`) if it holds an `sfd/` folder, and otherwise from
   `dustmaps/` at the repository root as before.
 - Added `envs/`: exports of the conda environments used in
   development.
-- Added `attila.multiwavelength.projection`, the first part of the
+- Added `attila.tiling.projection` (first as
+  `attila.multiwavelength.projection`), the first part of the
   work across datasets (`PLAN_multiwavelength.md`): the footprints of
   a catalogue are projected onto the pixel grid of another dataset
   without resampling any image (`project_segment`,
@@ -25,14 +75,14 @@ Minor additions on the 0.2 line, on the way to 1.0.0.
   projections are 2 to 9 times faster than the first version; only
   the pixels near the edge of a footprint are sampled, with the same
   result. `Sources.project_to` is a shortcut for `project_sources`.
-- `attila.multiwavelength.psf`: the PSF of a dataset built from star
+- `attila.field.psf`: the PSF of a dataset built from star
   positions (`build_epsf`, photutils `EPSFBuilder` with the settings
   of the VST core PSFs, without the smoothing that broadens PSFs at
   oversampling 1), its curve of growth, FWHM and 1D profile for the
   profile fits, resampling to another pixel scale, and the kernels
   that match a set of PSFs to the broadest one (`match_psfs`).
   `write_psf` writes the files that `AP_initialize` reads.
-- `attila.multiwavelength.photometry`: photometry of a footprint
+- `attila.properties.photometry`: photometry of a footprint
   across datasets. `segment_aperture_correction` (and
   `aperture_corrections` for a catalogue) gives, at fixed segment, the
   fraction of light that a PSF difference moves in or out of it,

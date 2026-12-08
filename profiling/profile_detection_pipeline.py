@@ -33,7 +33,7 @@ Examples
 Quick run on the central 4000 x 4000 pixels (a few minutes)::
 
     python profiling/profile_detection_pipeline.py --crop 6000 \\
-        --tile-arcmin 8
+        --order 10
 
 Full mosaic, wall times only (cProfile adds a large overhead to the
 stages that make hundreds of millions of Python-level calls)::
@@ -74,7 +74,6 @@ DEFAULT_PIPELINE = str(
     MOSAIC_S / "core" / "detection_pipeline_A_mag_correct_time.py"
 )
 DEFAULT_DATA = str(MOSAIC_S / "data" / "S_core_cutout")
-DEFAULT_TILING = str(MOSAIC_S / "core" / "output" / "tiling" / "tiling_[17_17]")
 
 
 def parse_args():
@@ -104,19 +103,18 @@ def parse_args():
         help="Distance of the field in Mpc.",
     )
     parser.add_argument(
-        "--tiling", default=DEFAULT_TILING,
-        help="Pickled Tiling to load (path without the '.pkl' suffix).",
+        "--order", type=int, default=9,
+        help="HEALPix order of the tiles: the cells are 6.9 arcmin "
+             "wide at order 9 and 3.4 arcmin at order 10.",
+    )
+    parser.add_argument(
+        "--margin-arcmin", type=float, default=1.0,
+        help="Margin added around the cells in the cutouts, in arcmin.",
     )
     parser.add_argument(
         "--crop", type=int, default=0,
         help="Side in pixels of a central square crop of the images; "
              "0 profiles the full mosaic.",
-    )
-    parser.add_argument(
-        "--tile-arcmin", type=float, default=0.0,
-        help="Tile side in arcmin used with --crop; 0 keeps the side "
-             "of the pickled tiling. A tile larger than the cropped "
-             "field produces no tiles.",
     )
     parser.add_argument(
         "--outdir", default=None,
@@ -236,23 +234,18 @@ def build_field(data_prefix, bands, zpts, distance_mpc, crop):
     return field
 
 
-def build_tiling(tiling_path, field, crop, tile_arcmin=0.0):
+def build_tiling(field, order, margin_arcmin):
     """
-    Load the pickled tiling, or rebuild it on a cropped field.
+    Build the HEALPix tiling of the field.
 
     Parameters
     ----------
-    tiling_path : str
-        The path of the pickled `Tiling`, without the `.pkl` suffix.
     field : attila.field.field.Field
-        The field the tiles are cut from.
-    crop : int
-        The side of the central crop in pixels. When non-zero a new
-        tiling with the same tile shape and overlap as the pickled one
-        is built from the cropped headers.
-    tile_arcmin : float
-        The tile side in arcmin of the rebuilt tiling; 0 keeps the side
-        of the pickled one.
+        The field the tiles are cut from, cropped or not.
+    order : int
+        The HEALPix order of the cells.
+    margin_arcmin : float
+        The margin added around the cells in the cutouts, in arcmin.
 
     Returns
     -------
@@ -263,23 +256,13 @@ def build_tiling(tiling_path, field, crop, tile_arcmin=0.0):
 
     from attila.tiling.tilingrid import Tiling
 
-    tiling = Tiling.load(tiling_path)
-    if not crop:
-        return tiling
-
-    if tile_arcmin:
-        tile_shape_sky = (tile_arcmin * u.arcmin, tile_arcmin * u.arcmin)
-    else:
-        tile_shape_sky = tuple(s * u.deg for s in tiling.tile_shape_sky)
-
-    cropped = Tiling(
+    tiling = Tiling(
         header_dict=field.multibandimages.property_dict("header"),
-        tile_shape_sky=tile_shape_sky,
-        overlap_sky=tiling.overlap_sky * u.deg,
-        grid_type=tiling.grid_type,
+        order=order,
+        margin_sky=margin_arcmin * u.arcmin,
     )
-    cropped.make_tiles()
-    return cropped
+    tiling.make_tiles()
+    return tiling
 
 
 class StageProfiler:
@@ -488,7 +471,7 @@ def main():
     )
     tiling = profiler.run(
         "load_tiling", build_tiling,
-        args.tiling, field, args.crop, args.tile_arcmin,
+        field, args.order, args.margin_arcmin,
     )
     extra["image_shape"] = list(field.multibandimages[bands[0]].shape)
 
