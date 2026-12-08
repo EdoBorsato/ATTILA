@@ -205,6 +205,27 @@ def pad_to_shape(array, shape):
 #                             value, zpt_i, pix_scale_i, in zip(array, self.zpt_dict.values(), self.pixel_scale_dict.values())])
 
 
+def clip_box(box, shape):
+    """
+    Clip a pixel box to an image.
+
+    Parameters
+    ----------
+    box : tuple of int
+        The box `(y0, y1, x0, x1)`, with exclusive upper limits.
+    shape : tuple of int
+        The shape `(n_y, n_x)` of the image.
+
+    Returns
+    -------
+    tuple of int
+        The box restricted to the image.
+    """
+    y0, y1, x0, x1 = box
+
+    return max(y0, 0), min(y1, shape[0]), max(x0, 0), min(x1, shape[1])
+
+
 def gaussian_smooth(array: npt.ArrayLike, sigma: float, truncate: float = 4.0) -> np.ndarray:
     """
     Smooth an image with a Gaussian kernel, ignoring invalid pixels.

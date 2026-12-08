@@ -1,11 +1,11 @@
-"""Tests of attila.multiwavelength.psf on synthetic stars."""
+"""Tests of attila.field.psf on synthetic stars."""
 
 import numpy as np
 import pytest
 from astropy.convolution import convolve_fft
 from astropy.modeling.models import Gaussian2D, Moffat2D
 
-from attila.multiwavelength.psf import (
+from attila.field.psf import (
     build_epsf,
     curve_of_growth,
     match_psfs,
@@ -140,3 +140,67 @@ def test_write_psf(tmp_path):
 
     assert path.name == 'epsf_1_H.fits'
     assert (tmp_path / 'epsf_1_H_profile.npy').exists()
+
+
+def _star_image():
+    from astropy import units as u
+    from astropy.wcs import WCS
+
+    from attila.field.field import Image
+
+    data, xs, ys = star_field(fwhm=3.0)
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+    wcs.wcs.cdelt = [-0.2 / 3600, 0.2 / 3600]
+
+    return Image('g', data, np.full(data.shape, 0.5), 0.2 * u.arcsec, wcs.to_header(), wcs), xs, ys
+
+
+def test_image_builds_and_shares_its_psf():
+    from astropy.coordinates import SkyCoord
+
+    image, xs, ys = _star_image()
+
+    assert image.psf is None and image.psf_oversampling == 1
+
+    stars = image.build_psf(xs, ys, size=21)
+
+    assert np.array_equal(image.psf, build_epsf(image.data, xs, ys, size=21)[0])
+    assert len(stars) == len(xs)
+    assert psf_fwhm(image.psf) == pytest.approx(3.0, rel=0.03)
+
+    # The cutouts carry the PSF of the image.
+    assert image.cutout_pixels(100, 200, 100, 200).psf is image.psf
+
+    centre = SkyCoord(*image.wcs.wcs_pix2world(300, 300, 0), unit='deg')
+
+    assert image.cutout(centre, (50, 50)).psf is image.psf
+
+
+def test_fit_targets_take_the_psf_of_the_image():
+    pytest.importorskip('astrophot')
+
+    from photutils.aperture import BoundingBox
+
+    from attila.field.field import MultibandImage
+    from attila.fitting.deblend_2D import AP_initialize, read_AP_targets
+    from attila.tiling.sources import Source
+
+    image, xs, ys = _star_image()
+
+    class Field:
+        zpt = {'g': 30.0}
+
+    source = Source(np.ones((40, 40), bool), None, 1, 1600, BoundingBox(280, 320, 280, 320))
+    source.mask = np.zeros((40, 40), bool)
+
+    source.get_data(MultibandImage([image]), same_grid=True)
+
+    assert read_AP_targets(AP_initialize(source, Field()))['g']['psf'] is None
+
+    image.psf = gaussian_psf(3.0, 21)
+    source.get_data(MultibandImage([image]), same_grid=True)
+
+    targets = AP_initialize(source, Field())
+
+    assert np.allclose(read_AP_targets(targets)['g']['psf'], image.psf)

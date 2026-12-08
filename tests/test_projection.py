@@ -1,5 +1,5 @@
 """
-Tests of `attila.multiwavelength.projection`.
+Tests of `attila.tiling.projection`.
 
 The grids are synthetic TAN projections near the Hydra cluster: a
 "VST" grid of 0.20" pixels and a "VIRCAM" grid of 0.339" pixels,
@@ -12,9 +12,8 @@ import pytest
 from astropy.wcs import WCS
 from photutils.aperture import BoundingBox
 
-from attila.multiwavelength.projection import (
-    AstrometricPatch,
-    GridMap,
+from attila.field.astrometry import AstrometricPatch, GridMap
+from attila.tiling.projection import (
     compute_edge_distances,
     compute_sky_frames,
     edge_distance_map,

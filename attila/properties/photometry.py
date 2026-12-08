@@ -3,7 +3,7 @@ Photometry of a footprint across datasets.
 
 A source detected in one dataset (its footprint `S`, a segment) is
 measured in another dataset inside the same footprint, projected on
-the other grid (`attila.multiwavelength.projection`). Two effects
+the other grid (`attila.tiling.projection`). Two effects
 make the fluxes in `S` not directly comparable:
 
 - **The PSFs differ.** Light of the source falls outside `S` in
@@ -13,7 +13,7 @@ make the fluxes in `S` not directly comparable:
       C_b(S) = F_S(image_b * K_b) / F_S(image_b),
 
   the flux in `S` of the image convolved with the kernel `K_b` that
-  matches its PSF to the reference one (`attila.multiwavelength.psf`),
+  matches its PSF to the reference one (`attila.field.psf`),
   over the flux in `S` of the image. `C_b F_b(S)` is the flux that
   band `b` would have in `S` with the reference PSF. It needs only a
   cutout of the image around `S`, padded by the half-size of the

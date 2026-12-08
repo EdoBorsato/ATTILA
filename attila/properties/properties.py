@@ -17,10 +17,19 @@ cutouts (`Sources.get_data`) and the Galactic extinction computed by
 The module-level functions hold the photometric formulae; the fluxes
 are in the image counts and are converted with the zero points of the
 field.
+
+The same class measures sources that were detected in another dataset
+and projected onto the pixel grid of the field
+(`Sources.project_to`): the measurements `flux_projected`,
+`flux_projected_err`, `flux_binary`, `area_coverage`, `frac_bad`,
+`coverage_lost` and `aperture_correction` wrap the functions of
+`attila.properties.photometry`. They are not run by default: add them
+to `Properties.functions`.
 """
 
 from attila.tiling.sources import Sources
 from attila.field.field import Field
+from attila.properties.photometry import aperture_corrections, projected_fluxes
 import multiprocessing
 import warnings
 
@@ -213,6 +222,22 @@ class Properties:
         The measurements run by `detection_properties`, in the order
         of the columns of the output table. The name of each method is
         the name of its column, or the prefix of its per-band columns.
+    background : float or dict
+        The background subtracted by the measurements of projected
+        sources (`flux_projected` and the others): a scalar, or for
+        every band a scalar or an image. 0 by default.
+    correlation : float, callable or dict
+        The factor by which the noise of a sum of pixels exceeds the
+        uncorrelated value, used by `flux_projected_err`; see
+        `attila.properties.photometry.projected_fluxes`. One value, or
+        one per band. 1 by default.
+    bad_value : float or None
+        The pixel value that marks missing data in the images, for
+        the measurements of projected sources. 0 by default.
+    kernels : dict or None
+        For every band, the kernel that matches its PSF to the
+        reference one (`attila.field.psf.match_psfs`), used by
+        `aperture_correction`.
     """
 
     def __init__(self, sources: Sources, field: Field, bands=None):
@@ -255,6 +280,13 @@ class Properties:
 
         # Aperture radius of `mag_aper`, in pixels (a deliberate choice).
         self.radius = 10
+
+        # Settings of the measurements of projected sources, which are
+        # not in `functions` by default.
+        self.background = 0.0
+        self.correlation = 1.0
+        self.bad_value = 0.0
+        self.kernels = None
 
         # The order of this list is the order of the output columns.
         # `mag_aper` comes before the centroid columns because it
@@ -776,6 +808,161 @@ class Properties:
 
         return std
 
+    def _band_setting(self, value, band):
+        """Return the value of a setting for a band (see `background`)."""
+        return value[band] if isinstance(value, dict) else value
+
+    def _projected(self):
+        """
+        Measure the projected sources on the image of every band.
+
+        The sources must be on the pixel grid of the images of the
+        field and hold their `coverage` (`Sources.project_to`). The
+        work is done by
+        `attila.properties.photometry.projected_fluxes`, on the full
+        images of the field: the noise map of a band gives the errors,
+        and `background`, `correlation` and `bad_value` are those of
+        this object. The image cutouts of the sources are not needed.
+
+        Returns
+        -------
+        dict
+            For every band, the table returned by `projected_fluxes`,
+            one row per source. It is computed once and kept.
+        """
+        if '_projected_tables' not in self.__dict__:
+            self._projected_tables = {}
+
+            for band in self.bands:
+                image = self.field.multibandimages[band]
+
+                self._projected_tables[band] = projected_fluxes(
+                    self.sources,
+                    image.data,
+                    background = self._band_setting(self.background, band),
+                    rms = image.noise,
+                    correlation = self._band_setting(self.correlation, band),
+                    bad_value = self.bad_value
+                )
+
+        return self._projected_tables
+
+    def _projected_column(self, name):
+        """Return a column of `_projected` as `(n_sources, n_bands)`."""
+        tables = self._projected()
+
+        return np.column_stack([np.asarray(tables[band][name]) for band in self.bands])
+
+    def flux_projected(self):
+        """
+        Compute the flux of every projected source in its footprint.
+
+        Every pixel counts with its coverage, the fraction of it that
+        lies inside the footprint projected from the grid of the
+        detection, so the area of the footprint is conserved. The
+        background is subtracted and the pixels with missing data are
+        left out (see `_projected`).
+
+        Returns
+        -------
+        numpy.ndarray
+            The fluxes in counts, shape `(n_sources, n_bands)`.
+        """
+        return self._projected_column('flux')
+
+    def flux_projected_err(self):
+        """
+        Compute the error of `flux_projected` from the noise maps.
+
+        Returns
+        -------
+        numpy.ndarray
+            The errors in counts, shape `(n_sources, n_bands)`: the
+            noise of the pixels, weighted by the coverage and added in
+            quadrature, times `correlation`.
+        """
+        return self._projected_column('flux_err')
+
+    def flux_binary(self):
+        """
+        Compute the flux of every projected source in its binary footprint.
+
+        Returns
+        -------
+        numpy.ndarray
+            The sums over the pixels of `source.segment`, in counts,
+            shape `(n_sources, n_bands)`.
+        """
+        return self._projected_column('flux_binary')
+
+    def area_coverage(self):
+        """
+        Return the area of every projected footprint, in pixels.
+
+        Returns
+        -------
+        numpy.ndarray
+            The sum of the coverage of each source, one value per
+            source. `area_pixel` gives the area of the binary
+            footprint.
+        """
+        return np.asarray(self._projected()[self.bands[0]]['area_coverage'])
+
+    def frac_bad(self):
+        """
+        Return the fraction of every footprint on missing pixels.
+
+        Returns
+        -------
+        numpy.ndarray
+            The fraction of the coverage that falls on pixels without
+            data, which the fluxes leave out, shape
+            `(n_sources, n_bands)`.
+        """
+        return self._projected_column('frac_bad')
+
+    def coverage_lost(self):
+        """
+        Return the fraction of every footprint outside the image.
+
+        Returns
+        -------
+        numpy.ndarray
+            One value per source, set by the projection.
+        """
+        return np.asarray(self._projected()[self.bands[0]]['coverage_lost'])
+
+    def aperture_correction(self):
+        """
+        Compute the segment aperture correction of every source.
+
+        For a band `b` with matching kernel `K_b` (`kernels[b]`), the
+        correction is `F_S(image_b * K_b) / F_S(image_b)`: the factor
+        that brings the flux in the footprint `S` to what it would be
+        with the reference PSF. The image of the band is convolved
+        once (`attila.properties.photometry.aperture_corrections`).
+        The sources must be on the pixel grid of the images of the
+        field.
+
+        Returns
+        -------
+        numpy.ndarray
+            The corrections, shape `(n_sources, n_bands)`; NaN where
+            a correction cannot be computed.
+
+        Raises
+        ------
+        ValueError
+            If `kernels` is not set.
+        """
+        if self.kernels is None:
+            raise ValueError("Set 'kernels' to the matching kernel of every band first.")
+
+        return np.column_stack([
+            aperture_corrections(self.sources, self.field.multibandimages[band].data, self.kernels[band])
+            for band in self.bands
+        ])
+
     def _table(self):
         """
         Run all the measurements and return them as a table.
@@ -825,7 +1012,7 @@ class Properties:
         # same ones to the stack.
         stack.functions = [getattr(stack, func.__name__) for func in self.functions]
 
-        for cached in ('_centroids', '_rel_centroids'):
+        for cached in ('_centroids', '_rel_centroids', '_projected_tables'):
             stack.__dict__.pop(cached, None)
 
         return stack

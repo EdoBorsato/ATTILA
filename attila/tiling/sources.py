@@ -192,8 +192,8 @@ def write_pack(filename, sources, threshold=None, step=None, level=9):
     meta = np.array([[
         source.label, source.previous_label, source.area,
         source.bbox.iymin, source.bbox.iymax, source.bbox.ixmin, source.bbox.ixmax,
-        getattr(source, 'cell_id', -1),
-        *getattr(source, 'peak', (-1, -1))
+        -1 if getattr(source, 'cell_id', None) is None else source.cell_id,
+        *((-1, -1) if getattr(source, 'peak', None) is None else source.peak)
     ] for source in sources], dtype=np.int64).reshape(len(sources), len(_PACK_COLUMNS))
 
     segments = [np.asarray(source.segment, dtype=bool) for source in sources]
@@ -286,12 +286,10 @@ def read_pack(filename, keep_det_arr=True):
             label = values['label'],
             area = values['area'],
             bbox = BoundingBox(ixmin=values['ixmin'], ixmax=values['ixmax'], iymin=values['iymin'], iymax=values['iymax']),
-            previous_label = values['previous_label']
+            previous_label = values['previous_label'],
+            cell_id = values['cell_id'] if values['cell_id'] >= 0 else None,
+            peak = (values['peak_y'], values['peak_x']) if values['cell_id'] >= 0 else None
         )
-
-        if values['cell_id'] >= 0:
-            source.cell_id = values['cell_id']
-            source.peak = (values['peak_y'], values['peak_x'])
 
         sources.append(source)
 
@@ -576,6 +574,24 @@ class Source:
     deblend : photutils.segmentation.SegmentationImage
         The deblended segmentation of the source cutout, set by the
         pipeline and read by `Sources.from_deblend`.
+    cell_id : int or None
+        The HEALPix identifier (nested) of the cell of the tiling the
+        source belongs to: the cell that contains its peak. A
+        deblended source belongs to the cell of its parent. None if
+        the source does not come from a tiling.
+    peak : tuple of int or None
+        The position `(y, x)`, in full-mosaic pixels, of the highest
+        value of the detection array on the footprint.
+    sky_frame, edge_distance, edge_pad
+        What `attila.tiling.projection` computes once per source and
+        reuses in every projection: the local map from the pixels of
+        the source to the sky, and the map of the distances to the
+        edge of the footprint. Only present after a projection.
+    coverage, coverage_area, coverage_lost
+        Only on the sources returned by a projection: the fraction of
+        every pixel of the box that the original footprint covers,
+        its sum, and the fraction of it that fell outside the target
+        image.
     """
     def __init__(self, 
                 segment: ArrayLike,
@@ -583,7 +599,9 @@ class Source:
                 label: int,
                 area: int,
                 bbox: BoundingBox,
-                previous_label=None) -> None:
+                previous_label=None,
+                cell_id=None,
+                peak=None) -> None:
         """
         Store the footprint, the detection cutout and the labels.
 
@@ -603,6 +621,11 @@ class Source:
         previous_label : int, optional
             The label of the parent source from the detection step. If
             None it is set to 0 (not deblended).
+        cell_id : int, optional
+            The HEALPix cell the source belongs to.
+        peak : tuple of int, optional
+            The position `(y, x)` of the peak of the detection array
+            on the footprint, in full-mosaic pixels.
         """
     
         self.segment = segment
@@ -615,6 +638,9 @@ class Source:
             self.previous_label=0
         else:
             self.previous_label=int(previous_label)
+
+        self.cell_id = None if cell_id is None else int(cell_id)
+        self.peak = None if peak is None else (int(peak[0]), int(peak[1]))
 
 
     @property
@@ -826,6 +852,11 @@ class Sources:
     properties : pandas.DataFrame
         The table of the measured properties, set by other modules or
         by `load_light`; saved by `save_light` if present.
+    catalogue : str or None
+        The path of the file that declares the packed files of the
+        collection (`write_catalogue`), set by the stages of the
+        pipeline. The stages hand over this file instead of the
+        sources, which are then read from it.
     """
     def __init__(self, sources:List[Source], header: Optional[fits.Header]=None) -> None:
         """
@@ -842,6 +873,7 @@ class Sources:
         self.sources= sources
         self.header=header
         self.wcs = WCS(self.header)
+        self.catalogue = None
 
     def __iter__(self):
         """
@@ -1566,7 +1598,7 @@ class Sources:
         Project the footprints onto the pixel grid of another dataset.
 
         A shortcut for
-        `attila.multiwavelength.projection.project_sources(self,
+        `attila.tiling.projection.project_sources(self,
         header_to, **kwargs)`, which documents the keyword arguments
         (astrometric patches, threshold, oversampling, tolerance). The
         sky frames of the sources are computed on the first call and
@@ -1585,7 +1617,7 @@ class Sources:
             The projected catalogue, on the target grid.
         """
         # Imported here: the projection module imports this one.
-        from attila.multiwavelength.projection import project_sources
+        from attila.tiling.projection import project_sources
 
         return project_sources(self, header_to, **kwargs)
 

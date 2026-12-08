@@ -1,4 +1,4 @@
-"""Tests of attila.multiwavelength.photometry."""
+"""Tests of attila.properties.photometry."""
 
 import numpy as np
 import pytest
@@ -7,7 +7,7 @@ from astropy.wcs import WCS
 from photutils.aperture import BoundingBox
 from scipy import ndimage
 
-from attila.multiwavelength.photometry import (
+from attila.properties.photometry import (
     aperture_corrections,
     convolve_image,
     noise_correlation,
@@ -15,7 +15,7 @@ from attila.multiwavelength.photometry import (
     psf_aperture_correction,
     segment_aperture_correction,
 )
-from attila.multiwavelength.psf import matching_kernel
+from attila.field.psf import matching_kernel
 from attila.tiling.sources import Source, Sources
 
 
@@ -159,7 +159,7 @@ def test_convolve_image_tiles():
 def test_projected_fluxes_conserve_flux():
     # A flat image: the coverage-weighted flux is the area of the
     # footprint times the level, whatever the grid.
-    from attila.multiwavelength.projection import project_sources
+    from attila.tiling.projection import project_sources
 
     shape_from, shape_to = (400, 400), (240, 240)
     h_from, h_to = header(shape_from, 0.2), header(shape_to, 0.339)
@@ -201,3 +201,106 @@ def test_noise_correlation():
     mask[::10, ::7] = True
     assert noise_correlation(white, block=32, mask=mask) == pytest.approx(1.0, abs=0.1)
 
+
+
+class _Field:
+    """The parts of a `Field` that `Properties` reads."""
+
+    def __init__(self, images, zpt):
+        from attila.field.field import MultibandImage
+
+        self.multibandimages = MultibandImage(images)
+        self.bands = [image.band for image in images]
+        self.zpt = zpt
+
+
+def _image(band, data, noise, hdr):
+    from astropy import units as u
+
+    from attila.field.field import Image
+
+    return Image(band, data, noise, 0.339 * u.arcsec, hdr, WCS(hdr))
+
+
+def test_properties_measure_projected_sources():
+    # The measurements of `Properties` on a projected catalogue are
+    # those of `projected_fluxes` on every band of the field.
+    from attila.properties.properties import Properties
+
+    shape_from, shape_to = (400, 400), (240, 240)
+    h_from, h_to = header(shape_from, 0.2), header(shape_to, 0.339)
+
+    sources = []
+    for label, (x, y) in enumerate([(200, 200), (120, 260), (395, 60)], start=1):
+        seg = disc((41, 41), (20, 20), 18)
+        sources.append(Source(seg, None, label, int(seg.sum()), BoundingBox(x - 20, x + 21, y - 20, y + 21)))
+
+    projected = Sources(sources, h_from).project_to(h_to, oversampling=4)
+
+    rng = np.random.default_rng(3)
+    data = {'J': rng.normal(5.0, 1.0, shape_to), 'H': rng.normal(8.0, 1.0, shape_to)}
+    data['H'][150:153, :] = 0.0
+    noise = {'J': np.full(shape_to, 0.5), 'H': np.full(shape_to, 0.8)}
+
+    field = _Field([_image(band, data[band], noise[band], h_to) for band in ('J', 'H')], {'J': 25.0, 'H': 24.0})
+
+    props = Properties(projected, field)
+    props.background = {'J': 5.0, 'H': 8.0}
+    props.correlation = 1.5
+    props.functions = [props.label, props.area_pixel, props.area_coverage, props.flux_projected,
+                       props.flux_projected_err, props.flux_binary, props.frac_bad, props.coverage_lost]
+
+    table = props.detection_properties().properties
+
+    assert list(table['label']) == [1, 2, 3]
+
+    for band, background in (('J', 5.0), ('H', 8.0)):
+        expected = projected_fluxes(projected, data[band], background=background, rms=noise[band], correlation=1.5)
+
+        assert np.allclose(table[f'flux_projected_{band}'], expected['flux'])
+        assert np.allclose(table[f'flux_projected_err_{band}'], expected['flux_err'])
+        assert np.allclose(table[f'flux_binary_{band}'], expected['flux_binary'])
+        assert np.allclose(table[f'frac_bad_{band}'], expected['frac_bad'])
+        assert np.allclose(table['area_coverage'], expected['area_coverage'])
+
+    assert table['frac_bad_J'].max() == 0 and table['frac_bad_H'].max() > 0
+    assert table['coverage_lost'][0] == 0 and table['coverage_lost'][2] > 0
+
+    # In parallel stacks the table is the same.
+    stacked = Properties(projected, field)
+    stacked.background, stacked.correlation = props.background, props.correlation
+    stacked.functions = [getattr(stacked, function.__name__) for function in props.functions]
+
+    assert np.allclose(stacked._stack(1, 3)._table()['flux_projected_H'], table['flux_projected_H'][1:])
+
+
+def test_properties_aperture_correction():
+    from attila.properties.properties import Properties
+
+    shape = (100, 100)
+    hdr = header(shape)
+    image = 1000 * gaussian(3.0, 100, 30, 30) + 500 * gaussian(3.0, 100, 70, 65)
+    kernel = matching_kernel(gaussian(3.0, 21), gaussian(4.0, 21))
+    delta = np.zeros((21, 21))
+    delta[10, 10] = 1.0
+
+    sources = []
+    for label, (x, y) in enumerate([(30, 30), (70, 65)], start=1):
+        seg = disc((12, 12), (6, 6), 4)
+        sources.append(Source(seg, None, label, int(seg.sum()), BoundingBox(x - 6, x + 6, y - 6, y + 6)))
+    catalogue = Sources(sources, hdr)
+
+    field = _Field([_image(band, image, np.ones(shape), hdr) for band in ('g', 'r')], {'g': 30.0, 'r': 30.0})
+
+    props = Properties(catalogue, field)
+
+    with pytest.raises(ValueError):
+        props.aperture_correction()
+
+    props.kernels = {'g': kernel, 'r': delta}
+
+    result = props.aperture_correction()
+
+    assert result.shape == (2, 2)
+    assert np.allclose(result[:, 0], aperture_corrections(catalogue, image, kernel))
+    assert np.allclose(result[:, 1], 1.0)

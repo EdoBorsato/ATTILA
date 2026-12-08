@@ -4,8 +4,13 @@ Containers for the single-band and multi-band images of a field.
 This module is the entry point of the pipeline flow. `Field` reads
 the FITS data and noise maps of every band of an observed field;
 each band is stored as an `Image` (data, noise, WCS, header, pixel
-scale) and the bands are collected in a `MultibandImage`. The same
-classes are used for the cutouts made around tiles and sources.
+scale and, when known, PSF) and the bands are collected in a
+`MultibandImage`. The same classes are used for the cutouts made
+around tiles and sources.
+
+The other modules of this sub-package describe the images further:
+`attila.field.psf` builds, measures and matches their PSFs, and
+`attila.field.astrometry` ties their pixel grids to each other.
 """
 import numpy as np
 
@@ -15,7 +20,7 @@ from astropy.nddata import Cutout2D
 from astropy.coordinates import SkyCoord
 from astropy import units as u
 
-from typing import List, Dict, Tuple, Union, Iterator
+from typing import List, Dict, Optional, Tuple, Union, Iterator
 
 from attila.utils.image_utils import compute_pixel_scale
 
@@ -248,6 +253,13 @@ class Image:
         The WCS of `data`.
     header : astropy.io.fits.Header
         The FITS header the image comes from.
+    psf : numpy.ndarray or None
+        The PSF of the image: a 2D array with an odd number of pixels
+        per side, the peak on the central pixel, normalised to a unit
+        sum. None until it is assigned or built with `build_psf`. The
+        cutouts of the image share it.
+    psf_oversampling : int
+        The oversampling of `psf` with respect to the image pixels.
     ax : matplotlib.axes.Axes
         The axes of the last call to `plot`.
     """
@@ -259,6 +271,8 @@ class Image:
             pixel_scale: float,
             header: fits.Header,
             wcs: WCS,
+            psf: Optional[np.ndarray] = None,
+            psf_oversampling: int = 1,
         ) -> None:
         """
         Store the data, the noise and the astrometry of the image.
@@ -277,6 +291,11 @@ class Image:
             The FITS header of the image.
         wcs
             The WCS of `data`.
+        psf
+            The PSF of the image, if known.
+        psf_oversampling
+            The oversampling of `psf` with respect to the image
+            pixels.
         """
         
         self.band = band
@@ -285,6 +304,8 @@ class Image:
         self.pixel_scale = pixel_scale
         self.wcs = wcs
         self.header = header
+        self.psf = psf
+        self.psf_oversampling = psf_oversampling
 
     @property
     def wcs(self) -> WCS:
@@ -350,7 +371,9 @@ class Image:
             noise=noise_cutout.data,
             pixel_scale=compute_pixel_scale(WCS(self.header)), 
             wcs=data_cutout.wcs, 
-            header=self.header)
+            header=self.header,
+            psf=self.psf,
+            psf_oversampling=self.psf_oversampling)
 
     def cutout_pixels(self, y0: int, y1: int, x0: int, x1: int) -> "Image":
         """
@@ -381,13 +404,48 @@ class Image:
             noise=self.noise[box],
             pixel_scale=self.pixel_scale,
             wcs=None,
-            header=self.header)
+            header=self.header,
+            psf=self.psf,
+            psf_oversampling=self.psf_oversampling)
 
         image._parent_wcs = self.wcs
         image._parent_slices = box
 
         return image
     
+    def build_psf(self, x, y, oversampling: int = 1, **kwargs):
+        """
+        Build the PSF of the image from the positions of stars.
+
+        The effective PSF is built by `attila.field.psf.build_epsf`
+        on the data of the image and stored in `psf`, with its
+        oversampling in `psf_oversampling`. The cutouts made from the
+        image afterwards carry it, so that it reaches the fits
+        (`attila.fitting.deblend_2D.AP_initialize`).
+
+        Parameters
+        ----------
+        x, y : array_like
+            The positions of the stars, 0-based pixels of the image.
+        oversampling
+            The oversampling of the PSF with respect to the image.
+        **kwargs
+            Passed to `build_epsf` (stamp size, iterations,
+            recentring, background subtraction).
+
+        Returns
+        -------
+        astropy.table.Table
+            One row per input star, as returned by `build_epsf`.
+        """
+        # Imported here: the PSF tools are not needed to load a field.
+        from attila.field.psf import build_epsf
+
+        self.psf, stars = build_epsf(self.data, x, y, oversampling=oversampling, **kwargs)
+        self.psf_oversampling = oversampling
+
+        return stars
+
     def plot(self, ax, additional_plotting=None, **kwargs):
         """
         Show the signal-to-noise map of the image on the given axes.

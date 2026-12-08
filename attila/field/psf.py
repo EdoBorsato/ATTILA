@@ -1,5 +1,5 @@
 """
-Point spread functions of the datasets, and the kernels that match them.
+Point spread functions of the images, and the kernels that match them.
 
 The PSF of a dataset is built empirically from stars, as for the VST
 core of Hydra I: postage stamps of point sources, combined by the
@@ -9,6 +9,11 @@ PSFs are then brought to a common pixel scale and matched: the kernel
 `K` that turns a narrow PSF `P_s` into a broader one `P_t`,
 `P_s * K = P_t`, is computed in Fourier space with a window that
 damps the noisy high frequencies (`photutils.psf.matching`).
+
+`Image.build_psf` (`attila.field.field`) builds the PSF of an image
+with `build_epsf` and keeps it in the image, from where it reaches the
+cutouts of the sources and the fits; the matching kernels feed the
+aperture corrections of `attila.properties.photometry`.
 
 Functions
 ---------

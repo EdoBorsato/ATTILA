@@ -67,7 +67,12 @@ def AP_initialize(source:Source, field:Field, psf_path:str=None):
     of the PSF with respect to the image is parsed from the path itself:
     it is the second element obtained by splitting `psf_path` at the
     underscores, and the pixel scale of the PSF is the image pixel
-    scale divided by it.
+    scale divided by it. These are the files written by
+    `attila.field.psf.write_psf`.
+
+    Without `psf_path`, the PSF held by the image itself is used, if
+    any (`Image.psf`, for example built with `Image.build_psf`), with
+    its own oversampling (`Image.psf_oversampling`).
 
     Parameters
     ----------
@@ -80,7 +85,8 @@ def AP_initialize(source:Source, field:Field, psf_path:str=None):
         each band to the zero point in magnitudes.
     psf_path
         The common prefix of the PSF files, one per band. `None` means
-        that the targets have no PSF and the models are not convolved.
+        the PSF of the images; if they have none, the targets have no
+        PSF and the models are not convolved.
 
     Returns
     -------
@@ -110,6 +116,13 @@ def AP_initialize(source:Source, field:Field, psf_path:str=None):
             psf_target_guess = ap.image.PSF_Image(
                 data=psf_data.astype(float),
                 pixelscale=image.pixel_scale.value/oversampling,
+            )
+
+        elif getattr(image, 'psf', None) is not None:
+
+            psf_target_guess = ap.image.PSF_Image(
+                data=np.abs(image.psf).astype(float),
+                pixelscale=image.pixel_scale.value/getattr(image, 'psf_oversampling', 1),
             )
 
         else:

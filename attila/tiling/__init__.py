@@ -1,1 +1,1 @@
-"""Sky tiling, tile containers and per-source cutouts."""
+"""HEALPix tiling, tile containers, sources and their projection."""

@@ -1,558 +1,407 @@
 """
-Sky tiling of a multi-band field and mosaicking of tile results.
+Sky tiling of a multi-band field in HEALPix cells.
 
 A wide-field mosaic is too large to be processed in one go, so the
-pipeline splits it into rectangular tiles defined on the sky. This
-module provides:
+pipeline splits it into tiles defined on the sky. This module
+provides:
 
-- `Tiling`, which computes the sky region common to all bands, lays
-  out the tiles (a regular overlapping grid or user-given centres),
-  extracts the per-tile cutouts with `astropy.nddata.Cutout2D` and
-  pastes per-tile results back into full-size arrays;
-- `guess_shape`, which proposes a tile size and grid layout matching
-  a target tile area;
-- private helpers that build the tile polygons with `shapely`.
+- `Tiling`, whose tiles are the cells of the HEALPix tessellation of
+  the sky (nested scheme, ICRS) that fall on the images of all the
+  bands. It selects the cells (`make_tiles`), extracts the data of a
+  tile (`get_tile_data`) or of any pixel box (`get_box_data`) and
+  writes the result of a tile into full-size arrays
+  (`tile_to_mosaic`);
+- `guess_order`, which proposes the HEALPix order whose cells match a
+  target tile area.
 
-All tile geometry is expressed in degrees of right ascension and
-declination. In the pipeline flow the module sits between `Field`
-(the images) and the detection step that runs on every tile.
+The cells are defined on the sky and not by the data: a cell
+identifier points to the same region for every band, epoch and
+survey, the cells have the same area at every declination, and their
+identifiers are the index used by HATS / LSDB catalogues.
+
+Only the index of a tile is HEALPix. The data of a tile are cut out
+of the images on their own pixel grid, as the bounding box of the
+cell plus a margin, so nothing is resampled.
+
+The tiles are processed independently and their results are not
+stitched together: a source belongs to the cell that contains its
+peak (`attila.detection.detection.detect_in_cells`). In the pipeline
+flow the module sits between `Field` (the images) and the detection
+step that runs on every tile.
 """
-import numpy as np
-import numpy.typing as npt
-
-from typing import Tuple, Literal, Optional, List, Dict, Callable, Union
-
-from attila.tiling.tiles import BaseTile
-
-import astropy.units as u
-from astropy.units import Quantity
-from astropy.wcs import WCS
-from astropy.coordinates import SkyCoord
-from astropy.nddata import Cutout2D
-from astropy.nddata.utils import add_array, overlap_slices
-from astropy.io import fits
-import warnings
-
-import shapely as sh
-from shapely.plotting import plot_polygon
-import matplotlib.pyplot as plt
-import pandas as pd
-
-from os import path
 import pickle
 
-# The supported tile layouts: a regular grid or given centres.
-grid_types = ['grid','sparse']
+from os import path
+from threading import Lock
+from typing import Callable, Dict, Literal, Optional, Tuple, Union
 
-# LABELS
-#
-# Design note on the "label-like" combination of overlapping values,
-# defined for segmentation maps and similar integer arrays where the
-# background (no source) is 0 and the sources are positive integers.
-#
-# If the two overlapping labels are equal: do nothing.
-# If one is 0 but not both: pick the larger one.
-# If they are both different and non-zero: pick the second.
-#
-# The latter condition is in line with how the matching will be done:
-#
-#     match 1 --> 2; combine 1 and 2; match 2 --> 1
-#
-# In `_combine_labels` below, the last case returns the larger label.
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
 
-def _combine_labels(label1, label2):
-    """
-    Combine two overlapping integer labels into one.
+import shapely as sh
 
-    This is the "label-like" combination intended for segmentation maps
-    and similar integer arrays, where 0 marks the background (no source)
-    and positive integers mark the sources.
+from astropy import units as u
+from astropy.coordinates import ICRS, SkyCoord
+from astropy.io import fits
+from astropy.units import Quantity
+from astropy.wcs import WCS
+from astropy_healpix import HEALPix
 
-    - If the two labels are equal, that label is returned.
-    - If exactly one of them is 0, the non-zero (larger) one is
-      returned.
-    - If they are different and both non-zero, the larger one is
-      returned.
+from attila.tiling.tiles import BaseTile
+from attila.utils.image_utils import clip_box
 
-    The function works on scalars, not on arrays.
+# The supported selections of cells: all those on the common footprint
+# of the bands, or only those that contain given positions.
+grid_types = ['grid', 'sparse']
 
-    Parameters
-    ----------
-    label1 : int
-        The label already present in the mosaic.
-    label2 : int
-        The label coming from the tile being added.
-
-    Returns
-    -------
-    int
-        The combined label.
-    """
-
-    if label1 == label2:
-        return label2
-    
-    elif (label1 != label2) & (label1 * label2 == 0):
-        return max([label1, label2])
-    
-    elif (label1 != label2) & (label1 * label2 != 0):
-        return max([label1, label2])
-
-def _add_array_func(array_large, array_small, position, func):
-    """
-    Combine a small array into a larger one at a given position.
-
-    This is a variant of `astropy.nddata.utils.add_array` in which the
-    overlapping region is not summed but combined with a user function:
-    `array_large[region] = func(array_large[region],
-    array_small[region])`. The part of the small array falling outside
-    the large array is ignored. The large array is modified in place.
-
-    Parameters
-    ----------
-    array_large : numpy.ndarray
-        The large array, modified in place.
-    array_small : numpy.ndarray
-        The small array to combine into `array_large`. It must not be
-        larger than `array_large` along any axis.
-    position : tuple
-        The pixel position of the centre of `array_small` in the
-        coordinates of `array_large`, in `(y, x)` order.
-    func : callable
-        The function `func(large_region, small_region)` returning the
-        combined values of the overlapping region.
-
-    Returns
-    -------
-    numpy.ndarray
-        The modified `array_large`.
-
-    Raises
-    ------
-    ValueError
-        If `array_small` is larger than `array_large` along any axis.
-    """
-
-
-    # Check if large array is not smaller
-    if all(
-        large_shape >= small_shape
-        for (large_shape, small_shape) in zip(array_large.shape, array_small.shape)
-    ):
-        
-        large_slices, small_slices = overlap_slices(
-            array_large.shape, array_small.shape, position
-        )
-
-        array_large[large_slices] = func(array_large[large_slices], array_small[small_slices])
-        return array_large
-    else:
-        raise ValueError("Can't add array. Small array too large.")
-    
-
-def _add_quantity_tuple(t, unit):
-    """Return the tuple `t` with every element multiplied by `unit`."""
-    return tuple([elem * unit for elem in t])
-
-def _make_grid_tiling(
-        polygon: sh.Polygon,
-        shape: Union[Tuple[float, float], List[Tuple[float, float]]],
-        overlap: float,
-        ):
-    """
-    Lay out a regular grid of overlapping tiles over a sky polygon.
-
-    The grid starts at the corner of the polygon bounding box with the
-    minimum right ascension and declination and advances by
-    `side - overlap` along each axis, so that neighbouring tiles share a
-    strip of width `overlap`. The tiles are rectangles in the (RA, Dec)
-    coordinate plane: no `cos(Dec)` factor is applied to the RA side.
-
-    A tile is kept if it lies entirely within the polygon, if it
-    contains the whole polygon, or if it partially overlaps it and the
-    common area is larger than one tenth of the tile area. The expected number of tiles (a float, computed
-    from the bounding box) is printed.
-
-    Parameters
-    ----------
-    polygon
-        The sky region to tile, with vertices in (RA, Dec) degrees.
-    shape
-        The tile sides `(side_ra, side_dec)` in degrees.
-    overlap
-        The overlap between neighbouring tiles in degrees.
-
-    Returns
-    -------
-    lskycoord : list of astropy.coordinates.SkyCoord
-        The centre of every kept tile (ICRS).
-    lpolygons : list of shapely.Polygon
-        The footprint of every kept tile in (RA, Dec) degrees.
-    """
-            
-    # Initialise the tile parameters from the polygon bounding box.
-    ra_min,dec_min,ra_max,dec_max=polygon.bounds
-    
-    Deltara =(ra_max-ra_min)
-    Deltadec=(dec_max-dec_min)
-
-    side_ra=shape[0]
-    side_dec=shape[1]
-    
-    Nmaxtile=(Deltara/(side_ra-overlap))*(Deltadec/(side_dec-overlap))
-    print('Creating {} tiles'.format(Nmaxtile))
-    
-    lskycoord=[]
-    lpolygons=[]
-
-    # Create the tiles row by row, from the minimum declination up.
-    while dec_min<dec_max:
-        ra_min=polygon.bounds[0]
-        while ra_min<ra_max:
-            poly_tile=_make_tile_polygon((ra_min,dec_min),(side_ra,side_dec))
-            # if sh.overlaps(intersection,poly_tile):
-            if (sh.overlaps(polygon,poly_tile) and sh.intersection(polygon,poly_tile).area>poly_tile.area/10.) or sh.within(poly_tile,polygon) or sh.within(polygon,poly_tile):
-                lskycoord.append(SkyCoord((ra_min+side_ra/2.)*u.deg, 
-                                            (dec_min+side_dec/2.)*u.deg,
-                                            frame="icrs", unit="deg"))
-                lpolygons.append(poly_tile)
-            
-            ra_min+=side_ra-overlap
-        dec_min+=side_dec-overlap
-    
-    return lskycoord, lpolygons
-
-def _make_sparse_tiling(
-        polygon: sh.Polygon,
-        shapes: Union[Tuple[float, float], List[Tuple[float, float]]],
-        centres: List[SkyCoord]
-        ):
-    """
-    Build the tiles centred on a list of user-given sky positions.
-
-    For every centre a rectangular tile is built in the (RA, Dec) plane.
-    Tiles that neither overlap the polygon nor lie within it are
-    discarded with a warning.
-
-    If `shapes` is a tuple the same shape is used for all tiles. If it
-    is a list, tile `j` is built with `shapes[j]`.
-
-    Parameters
-    ----------
-    polygon
-        The sky region to tile, with vertices in (RA, Dec) degrees.
-    shapes
-        The tile sides `(side_ra, side_dec)` in degrees, or a list with
-        one such tuple per centre.
-    centres
-        The requested tile centres.
-
-    Returns
-    -------
-    lskycoord : list of astropy.coordinates.SkyCoord
-        The centre of every kept tile.
-    lpolygons : list of shapely.Polygon
-        The footprint of every kept tile in (RA, Dec) degrees.
-    """
-    lskycoord, lpolygons = [], []
-
-    if type(shapes) is tuple:
-        for centre in centres:
-            poly_tile = _make_tile_polygon((centre.ra.deg-shapes[0]/2., centre.dec.deg-shapes[1]/2.), shapes)
-
-            if not (sh.overlaps(polygon, poly_tile) or sh.within(poly_tile, polygon)):
-                warnings.warn("The tile with centre {} does not overlap with the wcs_dict. The centre is removed.".format(centre))
-                                                                                                                       
-            else:
-                lskycoord.append(centre)
-                lpolygons.append(poly_tile)
-    
-    if type(shapes) is list:
-        for j, centre in enumerate(centres):
-            poly_tile = _make_tile_polygon((centre.ra.deg-shapes[j][0]/2., centre.dec.deg-shapes[j][1]/2.), shapes[j])
-
-            if not (sh.overlaps(polygon, poly_tile) or sh.within(poly_tile, polygon)):
-                warnings.warn("The tile with centre {} does not overlap with the wcs_dict. The centre is removed.".format(centre))
-                                                                                                                       
-            else:
-                lskycoord.append(centre)
-                lpolygons.append(poly_tile)
-
-    return lskycoord,lpolygons
- 
-
-def _make_tile_polygon(corner: Tuple[float, float],
-                      shape: Tuple[float, float]
-                      ) -> sh.Polygon:
-    """
-    Return the rectangular polygon of a tile in the (RA, Dec) plane.
-
-    Parameters
-    ----------
-    corner
-        The `(ra, dec)` of the tile corner with minimum RA and Dec, in
-        degrees.
-    shape
-        The tile sides `(side_ra, side_dec)` in degrees.
-
-    Returns
-    -------
-    shapely.Polygon
-        The closed rectangle with the four tile corners.
-    """
-    
-    polygon=sh.Polygon([(corner[0],corner[1]),
-                        (corner[0],corner[1]+shape[1]),
-                        (corner[0]+shape[0],corner[1]+shape[1]),
-                        (corner[0]+shape[0],corner[1]),
-                        (corner[0],corner[1])])
-    return polygon
-
-def _check_nan_in_data(centres, polygons, coverage_mask_dict, shape, wcs_dict):
-    """
-    Select tiles according to the coverage of the data.
-
-    For every tile and every band the coverage mask is cut out on the
-    tile footprint (`Cutout2D`, `mode="partial"`) and the fraction of
-    non-zero pixels is computed. A tile is covered in a band when this
-    fraction is larger than 0.9. The tiles returned are those covered
-    in all the bands; the other tiles are dropped.
-
-    Parameters
-    ----------
-    centres : list of astropy.coordinates.SkyCoord
-        The tile centres.
-    polygons : list of shapely.Polygon
-        The tile footprints, in the same order as `centres`.
-    coverage_mask_dict : dict
-        For every band, the full-image coverage mask (non-zero where
-        there are valid data).
-    shape : tuple of float
-        The tile shape in degrees, passed to `Cutout2D` as its `size`.
-    wcs_dict : dict
-        For every band, the `astropy.wcs.WCS` of the full image.
-
-    Returns
-    -------
-    updated_centres : list
-        The centres of the selected tiles.
-    updated_polygons : list
-        The footprints of the selected tiles.
-    """
-    bands = list(coverage_mask_dict.keys())
-
-    indexes = []
-
-    for i, centre in enumerate(centres):
-
-        for band in bands:
-            wcs = wcs_dict[band]
-
-            coverage_mask = coverage_mask_dict[band]
-            coverage_cutout = Cutout2D(coverage_mask, centre, _add_quantity_tuple(shape, u.deg), wcs=wcs, mode='partial')
-
-            # Count the tile in this band if more than 90% of its
-            # pixels are covered.
-            if np.count_nonzero(coverage_cutout.data)/coverage_cutout.data.size > 0.9:
-                indexes.append(i)
-          
-    
-    # Keep the tiles that are covered in every band.
-    unique_indexes, N = np.unique(indexes, return_counts=True)
-   
-    idx = np.where(N == len(bands))[0]
-
-    intersection_unique_indexes = unique_indexes[idx]
-
-    updated_centres = np.asarray(centres, dtype=object)[intersection_unique_indexes]
-    updated_polygons = np.asarray(polygons, dtype=object)[intersection_unique_indexes]
-
-    return updated_centres.tolist(), updated_polygons.tolist()     
 
 class Tiling:
     """
     A tiling of the sky region shared by a set of single-band images.
 
-    The object is built from the FITS headers of the bands. It computes
-    the intersection of the band footprints, lays out the tiles with
-    `make_tiles`, returns the data of one tile with `get_tile_data` and
-    writes the result of a tile back into full-image arrays with
-    `tile_to_mosaic`.
+    The tiles are the HEALPix cells of a given order (nested scheme,
+    ICRS) that fall on the images of all the bands. The object is
+    built from the FITS headers of the bands. It selects the cells
+    with `make_tiles`, returns the data of one tile with
+    `get_tile_data` and writes the result of a tile into full-image
+    arrays with `tile_to_mosaic`.
+
+    The side of a cell is about 58.6 deg / 2^order: 13.7 arcmin at
+    order 8, 6.9 arcmin at order 9 and 3.4 arcmin at order 10 (see
+    `guess_order`). A tile is the bounding box of its cell on the
+    pixel grid of a band, enlarged by a margin: the cutouts of
+    neighbouring tiles overlap by the margin and by the part of the
+    boxes outside the cells.
 
     Attributes
     ----------
     header_dict : dict
-        For every band, the FITS header of the full image. Setting it
-        also rebuilds `wcs_dict`.
+        For every band, the FITS header of the full image.
     wcs_dict : dict
-        For every band, the `astropy.wcs.WCS` built from the header.
-    tile_shape_sky : tuple of float
-        The tile sides in degrees.
-    overlap_sky : float
-        The overlap between neighbouring tiles in degrees.
+        For every band, the `astropy.wcs.WCS` of the full image.
+    order : int
+        The HEALPix order of the cells.
+    margin_sky : float
+        The margin added around the cells in the cutouts, in degrees.
     grid_type : str
-        Either `"grid"` (regular grid) or `"sparse"` (tiles centred on
-        given positions).
-    centres : list of astropy.coordinates.SkyCoord
-        The tile centres. Before `make_tiles` it holds the value passed
-        to the constructor.
+        Either `"grid"` (all the cells on the common footprint of the
+        bands) or `"sparse"` (only the cells that contain the
+        positions given to the constructor).
+    healpix : astropy_healpix.HEALPix
+        The tessellation.
+    cell_ids : numpy.ndarray
+        The HEALPix identifiers of the tiles (nested), sorted. Set by
+        `make_tiles`.
+    centres : astropy.coordinates.SkyCoord
+        The centres of the cells. Set by `make_tiles`.
     polygons : list of shapely.Polygon
-        The tile footprints in (RA, Dec) degrees, set by `make_tiles`.
-    wcs_polygon_list : list of shapely.Polygon
-        The sky footprint of every band.
-    wcs_intersection : shapely.Polygon
-        The sky region common to all bands.
-    coverage_mask_dict : dict
-        The coverage masks, only present if passed to `make_tiles`.
+        The footprints of the cells, with vertices in (RA, Dec)
+        degrees. Set by `make_tiles`.
     """
 
     def __init__(
-            self, 
+            self,
             header_dict: Dict[str, fits.Header],
-            tile_shape_sky: Union[Tuple[Quantity, Quantity], List[Tuple[Quantity, Quantity]]], #or List(Tuple[Quantity, Quantity])
-            overlap_sky: Quantity = 0 * u.arcsec, 
-            grid_type: Literal[grid_types] = "grid", 
-            centres: SkyCoord = None, 
+            order: int = 9,
+            margin_sky: Quantity = 1 * u.arcmin,
+            grid_type: Literal['grid', 'sparse'] = "grid",
+            centres: Optional[SkyCoord] = None,
         ) -> None:
         """
-        Store the tiling parameters and intersect the band footprints.
+        Store the headers and define the tessellation.
 
         Parameters
         ----------
         header_dict
-            For every band, the FITS header of the full image, from
-            which the WCS is built.
-        tile_shape_sky
-            The two tile sides as angular quantities, converted to
-            degrees. The grid tiling uses the first as the RA side and
-            the second as the Dec side. A list of such tuples is
-            accepted by the setter but not by `make_tiles`.
-        overlap_sky
-            The overlap between neighbouring tiles as an angular
-            quantity, converted to degrees.
+            For every band, the FITS header of the full image.
+        order
+            The HEALPix order of the cells.
+        margin_sky
+            The margin added around every cell in the cutouts, as an
+            angle. It only affects the speed of the detection: sources
+            larger than the margin are handled anyway, but each of
+            them costs one more segmentation.
         grid_type
-            `"grid"` for a regular grid covering the common footprint,
-            `"sparse"` for tiles centred on `centres`.
+            `"grid"` for all the cells on the common footprint of the
+            bands, `"sparse"` for the cells that contain `centres`.
         centres
-            The tile centres, required if `grid_type` is `"sparse"`.
-            With `"grid"` they are computed by `make_tiles`.
+            The sky positions that select the cells, required if
+            `grid_type` is `"sparse"`. After `make_tiles` the
+            attribute `centres` holds the centres of the cells.
 
         Raises
         ------
         ValueError
-            If the footprints of the bands have no common region.
+            If `grid_type` is not one of `grid_types`, or if it is
+            `"sparse"` and no centres are given.
         """
-        
-        self.header_dict = header_dict
-        self.tile_shape_sky = tile_shape_sky
-        self.overlap_sky = overlap_sky
-        self.centres = centres
+        if grid_type not in grid_types:
+            raise ValueError(f"grid_type must be one of {grid_types}")
+
+        if grid_type == 'sparse' and centres is None:
+            raise ValueError("A 'sparse' tiling needs the centres that select its cells.")
+
+        self.header_dict = dict(header_dict)
+        self.order = int(order)
+        self.margin_sky = margin_sky.to(u.deg).value
         self.grid_type = grid_type
-        # TODO: add a check on `tile_shape_sky`.
 
-        # Compute the intersection between the sky footprints of the
-        # WCSs of all bands.
+        # The positions given by the user; `centres` is replaced by
+        # the centres of the cells in `make_tiles`.
+        self._requested_centres = centres
 
-        self.wcs_polygon_list = [sh.Polygon(self.wcs_dict[band].calc_footprint()) for band in self.wcs_dict.keys()]
+        self.healpix = HEALPix(nside=2**self.order, order='nested', frame=ICRS())
 
-        self.wcs_intersection = sh.intersection_all(self.wcs_polygon_list)
+        self.cell_ids = None
+        self.centres = None
+        self.polygons = None
 
-        if self.wcs_intersection.is_empty:
-                raise ValueError("Empty intersection between datasets.")
+        self._boxes = {}
+        self._lock = Lock()
+
+    def __getstate__(self):
+        """Return the state to pickle, without the lock."""
+        state = self.__dict__.copy()
+        state.pop('_lock', None)
+
+        return state
+
+    def __setstate__(self, state):
+        """Restore the pickled state and create a new lock."""
+        self.__dict__.update(state)
+        self._lock = Lock()
 
     @property
-    def header_dict(self):
-        """The FITS header of the full image of every band."""
-        return self._header_dict
-    
-    @header_dict.setter
-    def header_dict(self, header_dict):
-        """Set the headers and rebuild the WCS of every band."""
-        self._header_dict = header_dict
-        self._wcs_dict = {band: WCS(header) for band, header in header_dict.items()}
+    def bands(self):
+        """The names of the bands."""
+        return list(self.header_dict.keys())
 
     @property
     def wcs_dict(self):
-        """The WCS of the full image of every band."""
+        """The WCS of every band, built from the headers."""
+        if getattr(self, '_wcs_dict', None) is None or set(self._wcs_dict) != set(self.header_dict):
+            self._wcs_dict = {band: WCS(header) for band, header in self.header_dict.items()}
+
         return self._wcs_dict
-    
-    # @wcs_dict.setter
-    # def wcs_dict(self):
-    #     self._wcs_dict = {band: WCS(header) for band, header in self.header_dict.items()}
 
     @property
-    def tile_shape_sky(self):
-        """The tile sides in degrees, as plain floats."""
-        return self._tile_shape_sky
-    
-    @tile_shape_sky.setter
-    def tile_shape_sky(self, tile_shape_sky):
-        """
-        Set the tile shape, converting the sides to degrees.
+    def cell_size_sky(self):
+        """The side of a cell (square root of its area) in degrees."""
+        return self.healpix.pixel_resolution.to(u.deg).value
 
-        A tuple of two angular quantities is stored as a tuple of floats
-        in degrees, and a list of such tuples as a list of tuples of
-        floats in degrees. Any other type leaves the attribute unset.
+    def _image_shape(self, band):
+        """Return the shape `(n_y, n_x)` of the image of a band."""
+        header = self.header_dict[band]
+
+        return int(header['NAXIS2']), int(header['NAXIS1'])
+
+    def _pixel_scale(self, band):
+        """Return the mean pixel scale of a band in degrees."""
+        scales = self.wcs_dict[band].proj_plane_pixel_scales()
+
+        return float(np.mean([scale.to_value(u.deg) for scale in scales]))
+
+    def margin_pixels(self, band):
+        """
+        Return the margin of the cutouts of a band in pixels.
 
         Parameters
         ----------
-        tile_shape_sky : tuple or list of tuple
-            The two tile sides as angular `astropy.units.Quantity`.
+        band : str
+            The name of the band.
 
-        Raises
-        ------
-        ValueError
-            If a list is given and one of its elements is not a tuple.
+        Returns
+        -------
+        int
+            The margin, rounded up.
         """
-        if type(tile_shape_sky) is tuple:
-            
-            self._tile_shape_sky = tuple([elem.to(u.deg).value for elem in tile_shape_sky])
+        return int(np.ceil(self.margin_sky / self._pixel_scale(band)))
 
-        elif type(tile_shape_sky) is list:
-            for tile_shape_sky_i in tile_shape_sky:
-                if type(tile_shape_sky_i) is not tuple:
-                    raise ValueError("tile_shape_sky must be a list of tuples of two angular astropy.units.Quantity")
-
-            self._tile_shape_sky = [
-                tuple([elem.to(u.deg).value for elem in tile_shape_sky_i])
-                for tile_shape_sky_i in tile_shape_sky
-            ]
-
-    @property
-    def overlap_sky(self):
-        """The overlap between neighbouring tiles in degrees."""
-        return self._overlap_sky
-    
-    @overlap_sky.setter
-    def overlap_sky(self, overlap_sky):
-        """Set the overlap, converting the quantity to degrees."""
-        self._overlap_sky = overlap_sky.to(u.deg).value
-
-    @property
-    def grid_type(self):
-        """The type of tiling, `"grid"` or `"sparse"`."""
-        return self._grid_type
-    
-    @grid_type.setter
-    def grid_type(self, grid_type):
+    def cells_of_pixels(self, x, y, band):
         """
-        Set the type of tiling, checking it is one of `grid_types`.
+        Return the HEALPix cell of pixel positions.
+
+        Parameters
+        ----------
+        x, y : array_like
+            The pixel coordinates (0-based, pixel centres at integers).
+        band : str
+            The band whose WCS is used.
+
+        Returns
+        -------
+        numpy.ndarray
+            The nested HEALPix identifier of every position.
         """
-        if grid_type in grid_types:
-            self._grid_type = grid_type
-        else:
-            raise ValueError(f"grid_type must be one of {grid_types}")
+        # A WCS object is not safe to call from several threads.
+        with self._lock:
+            lon, lat = self.wcs_dict[band].all_pix2world(np.atleast_1d(x), np.atleast_1d(y), 0)
+
+        return self.healpix.lonlat_to_healpix(lon * u.deg, lat * u.deg)
+
+    def _cells_on_image(self, band):
+        """
+        Find the cells that fall on the image of a band.
+
+        The image is sampled on a lattice four times finer than the
+        cells, which finds every cell that lies inside the image, and
+        at every pixel of its border, which finds the cells that are
+        only partly on the image, however small the part.
+
+        Parameters
+        ----------
+        band : str
+            The name of the band.
+
+        Returns
+        -------
+        numpy.ndarray
+            The sorted identifiers of the cells.
+        """
+        n_y, n_x = self._image_shape(band)
+
+        step = max(self.cell_size_sky / self._pixel_scale(band) / 4.0, 1.0)
+
+        xs = np.unique(np.append(np.arange(0, n_x - 1, step), n_x - 1))
+        ys = np.unique(np.append(np.arange(0, n_y - 1, step), n_y - 1))
+
+        grid_x, grid_y = np.meshgrid(xs, ys)
+
+        border_x = np.arange(n_x)
+        border_y = np.arange(n_y)
+
+        x = np.concatenate([
+            grid_x.ravel(), border_x, border_x,
+            np.zeros(n_y), np.full(n_y, n_x - 1)
+        ])
+        y = np.concatenate([
+            grid_y.ravel(), np.zeros(n_x), np.full(n_x, n_y - 1),
+            border_y, border_y
+        ])
+
+        return np.unique(self.cells_of_pixels(x, y, band))
+
+    def _cell_boxes(self, cell_ids, band):
+        """
+        Return the pixel bounding boxes of cells on the image of a band.
+
+        The border of every cell is sampled with 16 points per side,
+        converted to pixels, and enlarged by two pixels, so that the
+        box contains all the pixels of the cell.
+
+        Parameters
+        ----------
+        cell_ids : numpy.ndarray
+            The identifiers of the cells.
+        band : str
+            The name of the band.
+
+        Returns
+        -------
+        numpy.ndarray
+            One row `(y0, y1, x0, x1)` per cell, clipped to the image,
+            with exclusive upper limits. A cell outside the image has
+            `y1 <= y0` or `x1 <= x0`.
+        """
+        lon, lat = self.healpix.boundaries_lonlat(cell_ids, step=16)
+
+        x, y = self.wcs_dict[band].all_world2pix(lon.to_value(u.deg), lat.to_value(u.deg), 0)
+
+        n_y, n_x = self._image_shape(band)
+
+        y0 = np.clip(np.floor(y.min(axis=1)).astype(int) - 2, 0, n_y)
+        y1 = np.clip(np.ceil(y.max(axis=1)).astype(int) + 3, 0, n_y)
+        x0 = np.clip(np.floor(x.min(axis=1)).astype(int) - 2, 0, n_x)
+        x1 = np.clip(np.ceil(x.max(axis=1)).astype(int) + 3, 0, n_x)
+
+        return np.stack([y0, y1, x0, x1], axis=1)
+
+    def make_tiles(
+            self,
+            coverage_mask_dict: Optional[Dict[str, npt.ArrayLike]] = None,
+            min_coverage: float = 0.0,
+        ) -> None:
+        """
+        Select the cells of the tiling.
+
+        A cell is kept if it falls on the image of every band. With
+        `grid_type="sparse"` it must also contain at least one of the
+        positions given to the constructor. If coverage masks are
+        given, now or in a previous call, the cell must also have, in
+        every band, a fraction of covered pixels in its bounding box
+        larger than `min_coverage`.
+
+        The results are stored in `cell_ids`, `centres` and
+        `polygons`.
+
+        Parameters
+        ----------
+        coverage_mask_dict
+            For every band, a full-image array that is non-zero where
+            the band has valid data. If None, the masks stored by a
+            previous call, if any, are used.
+        min_coverage
+            The minimum covered fraction, between 0 and 1.
+        """
+        if coverage_mask_dict is not None:
+            self.coverage_mask_dict = coverage_mask_dict
+            self.min_coverage = min_coverage
+
+        bands = self.bands
+
+        cell_ids = self._cells_on_image(bands[0])
+
+        for band in bands[1:]:
+            cell_ids = np.intersect1d(cell_ids, self._cells_on_image(band))
+
+        if self.grid_type == 'sparse':
+            wanted = self.healpix.skycoord_to_healpix(self._requested_centres)
+            cell_ids = np.intersect1d(cell_ids, np.atleast_1d(wanted))
+
+        boxes = {band: self._cell_boxes(cell_ids, band) for band in bands}
+
+        keep = np.ones(cell_ids.size, dtype=bool)
+
+        for band in bands:
+            box = boxes[band]
+            keep &= (box[:, 1] > box[:, 0]) & (box[:, 3] > box[:, 2])
+
+        if hasattr(self, 'coverage_mask_dict'):
+            for band in bands:
+                mask = self.coverage_mask_dict[band]
+
+                for i in np.flatnonzero(keep):
+                    y0, y1, x0, x1 = boxes[band][i]
+                    covered = np.count_nonzero(mask[y0:y1, x0:x1]) / ((y1 - y0) * (x1 - x0))
+
+                    if covered <= self.min_coverage:
+                        keep[i] = False
+
+        if not keep.any():
+            raise ValueError("No HEALPix cell of the tiling falls on the images of all the bands.")
+
+        self.cell_ids = cell_ids[keep]
+        self._boxes = {band: boxes[band][keep] for band in bands}
+
+        self.centres = self.healpix.healpix_to_skycoord(self.cell_ids)
+
+        lon, lat = self.healpix.boundaries_lonlat(self.cell_ids, step=1)
+
+        self.polygons = [
+            sh.Polygon(np.column_stack([lon_i.to_value(u.deg), lat_i.to_value(u.deg)]))
+            for lon_i, lat_i in zip(lon, lat)
+        ]
 
     def add_band(self, band: str, header: fits.Header):
         """
         Return a new tiling that also includes an additional band.
 
-        A new `Tiling` is created with the header of the new band added
-        to a copy of `header_dict` and with the same tile shape,
-        overlap, grid type and centres. Its tiles are then made again,
-        so that they refer to the footprint common to all bands
-        including the new one. The coverage masks given to `make_tiles`,
-        if any, are applied again. The current object is not modified.
+        The cells are selected again, so that they fall on the images
+        of all the bands including the new one. The coverage masks
+        given to `make_tiles`, if any, are applied again; a mask for
+        the new band is not required. The current object is not
+        modified.
 
         Parameters
         ----------
@@ -566,90 +415,120 @@ class Tiling:
         Tiling
             The new tiling, with `make_tiles` already called.
         """
-        new_header_dict = self.header_dict.copy()
+        new_header_dict = dict(self.header_dict)
         new_header_dict[band] = header
 
-        tile_shape_sky = tuple([tsp * u.deg for tsp in self.tile_shape_sky])
-        overlap_sky = self.overlap_sky * u.deg
+        new_tiling = Tiling(new_header_dict, self.order, self.margin_sky * u.deg, self.grid_type,
+                            self._requested_centres)
 
-        new_tiling = Tiling(new_header_dict, tile_shape_sky, overlap_sky, self.grid_type, self.centres)
+        if hasattr(self, 'coverage_mask_dict'):
+            masks = dict(self.coverage_mask_dict)
+            masks.setdefault(band, np.ones(new_tiling._image_shape(band), dtype=bool))
 
-        new_tiling.make_tiles(getattr(self, "coverage_mask_dict", None))
+            new_tiling.make_tiles(masks, self.min_coverage)
+
+        else:
+            new_tiling.make_tiles()
 
         return new_tiling
 
-    def make_tiles(
-            self, 
-            coverage_mask_dict: Optional[Dict[str, npt.ArrayLike]] = None,
-        ) -> None:
+    def cell_box(self, index: int, band: str, margin_pixels: Optional[int] = None):
         """
-        Compute the centres and footprints of the tiles.
-
-        With `grid_type="grid"` a regular grid of overlapping tiles is
-        laid over `wcs_intersection`; with `grid_type="sparse"` one tile
-        is built around each of the `centres` given to the constructor.
-        The results are stored in the attributes `centres` (list of
-        `SkyCoord`) and `polygons` (list of `shapely.Polygon`).
-
-        If coverage masks are given, now or in a previous call, the
-        tiles are then selected with `_check_nan_in_data`.
-
-        Parameters
-        ----------
-        coverage_mask_dict
-            For every band, a full-image array that is non-zero where
-            the band has valid data. If None, the masks stored by a
-            previous call, if any, are used.
-
-        Raises
-        ------
-        ValueError
-            If `tile_shape_sky` is not a tuple.
-        """
-
-        if coverage_mask_dict is not None:
-            self.coverage_mask_dict=coverage_mask_dict
-
-        if type(self.tile_shape_sky) is not tuple:
-            raise ValueError("make_tiles works only if tile_shape_sky is a tuple: tiles of different sizes are not supported yet.")
-
-        # if self.grid_type != "grid":
-        #     raise ValueError("A tiling only work with a 'grid' grid type. If 'sparse' provide the centres")
-        
-        if self.grid_type == 'grid':
-            self.centres, self.polygons = _make_grid_tiling(self.wcs_intersection, self.tile_shape_sky, self.overlap_sky)
-
-        if self.grid_type == 'sparse':
-            self.centres, self.polygons = _make_sparse_tiling(self.wcs_intersection, self.tile_shape_sky, self.centres)
-            
-        if hasattr(self, "coverage_mask_dict"):
-            self.centres, self.polygons = _check_nan_in_data(self.centres, self.polygons, self.coverage_mask_dict, self.tile_shape_sky, self.wcs_dict)
-
-    def get_tile_data(
-            self, 
-            index: int,
-            Tile: BaseTile, 
-            input_dict: Dict[str, Dict[str, npt.ArrayLike]],
-        ) -> BaseTile:
-        """
-        Extract the data of one tile from full-image arrays.
-
-        A tile object is created with the sky shape and overlap of the
-        tiling (both in degrees) and, for every band and every named
-        array of `input_dict`, the region of the tile is cut out with
-        `Cutout2D` (`mode="partial"`, so that tiles crossing the image
-        border are padded) and stored in the tile together with the WCS
-        of the cutout.
+        Return the pixel box of a tile on the image of a band.
 
         Parameters
         ----------
         index
-            The index of the tile in `centres`.
+            The position of the tile in `cell_ids`.
+        band
+            The name of the band.
+        margin_pixels
+            The margin added around the bounding box of the cell, in
+            pixels. If None, the margin of the tiling is used.
+
+        Returns
+        -------
+        inner : tuple of int
+            The bounding box `(y0, y1, x0, x1)` of the cell, with
+            exclusive upper limits.
+        outer : tuple of int
+            The same box enlarged by the margin and clipped to the
+            image.
+        """
+        if self.cell_ids is None:
+            raise ValueError("The tiles are not defined yet: call 'make_tiles' first.")
+
+        if margin_pixels is None:
+            margin_pixels = self.margin_pixels(band)
+
+        y0, y1, x0, x1 = (int(v) for v in self._boxes[band][index])
+
+        outer = clip_box(
+            (y0 - margin_pixels, y1 + margin_pixels, x0 - margin_pixels, x1 + margin_pixels),
+            self._image_shape(band)
+        )
+
+        return (y0, y1, x0, x1), outer
+
+    def _cutout_wcs(self, band, box):
+        """
+        Return the WCS of a pixel box of the image of a band.
+
+        Parameters
+        ----------
+        band : str
+            The name of the band.
+        box : tuple of int
+            The box `(y0, y1, x0, x1)`, with exclusive upper limits.
+
+        Returns
+        -------
+        astropy.wcs.WCS
+            The WCS of the cutout.
+        """
+        y0, y1, x0, x1 = box
+
+        # A WCS object is not safe to use from several threads.
+        with self._lock:
+            return self.wcs_dict[band][y0:y1, x0:x1]
+
+    def get_tile_data(
+            self,
+            index: int,
+            Tile: BaseTile,
+            input_dict: Dict[str, Dict[str, npt.ArrayLike]],
+            margin_pixels: Optional[int] = None,
+        ) -> BaseTile:
+        """
+        Extract the data of one tile from full-image arrays.
+
+        A tile object is created with the sky size of a cell and the
+        margin of the tiling (both in degrees) and, for every band
+        and every named array of `input_dict`, the bounding box of
+        the cell plus the margin is cut out of the array, on its own
+        pixel grid. The cutouts are views of the input arrays, not
+        copies, and are stored in the tile together with the WCS of
+        the cutout. An array that is computed on request (a
+        `attila.detection.detection.LazyDetectionArray`) is computed
+        here, on the cutout only.
+
+        The tile also receives the HEALPix identifier of its cell
+        (`cell_id`) and, for every band, the box of the cell and that
+        of the cutout in the full image (`inner_box`, `outer_box`), as
+        `(y0, y1, x0, x1)`.
+
+        Parameters
+        ----------
+        index
+            The position of the tile in `cell_ids`.
         Tile
             The tile class to instantiate, `BaseTile` or a subclass.
         input_dict
             The full-image arrays as `input_dict[band][name]`. The
             arrays of a band must share the WCS of that band.
+        margin_pixels
+            The margin of the cutout in pixels. If None, the margin of
+            the tiling is used.
 
         Returns
         -------
@@ -660,154 +539,176 @@ class Tiling:
         Raises
         ------
         ValueError
-            If the tile centres have not been computed or provided.
+            If the tiles have not been made.
         """
-
-        # warnings.warn("Bands in data_dicts should match the length of wcs_dict. Each array in the propoer band should have the same wcs.")
-
-        if self.centres is None:
-            raise ValueError("The centres of the tiles must be provided. Either call 'make_tiles' if grid_type is 'grid' or provide the 'centres' attribute")
-
         bands = list(input_dict.keys())
 
-        centre = self.centres[index]
-
         tile = Tile(
-            shape = self.tile_shape_sky, 
-            overlap = self.overlap_sky,
-            bands = bands,
-            index = index
+            shape=(self.cell_size_sky, self.cell_size_sky),
+            overlap=self.margin_sky,
+            bands=bands,
+            index=index,
+            cell_id=int(self.cell_ids[index]) if self.cell_ids is not None else None
         )
 
         for band in bands:
-            wcs = self.wcs_dict[band]
+            inner, outer = self.cell_box(index, band, margin_pixels)
 
-            data_names = list(input_dict[band].keys())
+            tile.inner_box[band] = inner
+            tile.outer_box[band] = outer
 
-            for name in data_names:
-                data = input_dict[band][name]
+            y0, y1, x0, x1 = outer
 
-                data_cutout = Cutout2D(data, centre, _add_quantity_tuple(self.tile_shape_sky, u.deg), wcs=wcs, mode='partial')
+            wcs = self._cutout_wcs(band, outer)
 
-                tile.add_data(band, name, data_cutout.data, data_cutout.wcs)
-
-                # tile.add_reg(band, name, data_cutout.wcs)
+            for name, data in input_dict[band].items():
+                tile.add_data(band, name, data[y0:y1, x0:x1], wcs)
 
         return tile
-    
+
+    def get_box_data(
+            self,
+            box: Tuple[int, int, int, int],
+            Tile: BaseTile,
+            input_dict: Dict[str, Dict[str, npt.ArrayLike]],
+        ) -> BaseTile:
+        """
+        Extract the data of a pixel box that is not a cell.
+
+        The work of a cell sometimes needs a region that is not its
+        own cutout: a source larger than the cutout, which is detected
+        again on a box that contains it, or a piece of an array that
+        is computed on request. This method returns such a region as
+        a tile, so that it is handled like the tile of a cell. The
+        same pixel box is cut out of every array, so the bands of
+        `input_dict` must share the pixel grid.
+
+        The tile has no cell: its `index` and `cell_id` are None, its
+        overlap is 0 and `inner_box` and `outer_box` are both the box,
+        clipped to the image.
+
+        Parameters
+        ----------
+        box
+            The box `(y0, y1, x0, x1)` in full-image pixels, with
+            exclusive upper limits.
+        Tile
+            The tile class to instantiate, `BaseTile` or a subclass.
+        input_dict
+            The full-image arrays as `input_dict[band][name]`.
+
+        Returns
+        -------
+        BaseTile
+            The tile, with `data2D[band][name]` and `reg[band][name]`
+            filled.
+        """
+        bands = list(input_dict.keys())
+
+        box = clip_box(tuple(int(v) for v in box), self._image_shape(bands[0]))
+
+        y0, y1, x0, x1 = box
+
+        scale = self._pixel_scale(bands[0])
+
+        tile = Tile(
+            shape=((y1 - y0) * scale, (x1 - x0) * scale),
+            overlap=0.0,
+            bands=bands,
+            index=None
+        )
+
+        for band in bands:
+            tile.inner_box[band] = box
+            tile.outer_box[band] = box
+
+            wcs = self._cutout_wcs(band, box)
+
+            for name, data in input_dict[band].items():
+                tile.add_data(band, name, data[y0:y1, x0:x1], wcs)
+
+        return tile
+
     def tile_to_mosaic(
-            self, 
+            self,
             tile: BaseTile,
             band: str,
             output_dict: Dict[str, Dict[str, npt.ArrayLike]],
-            combine_func=None
-            ) -> None:
+        ) -> None:
         """
-        Paste the arrays of a tile back into the full-image arrays.
+        Write the arrays of a tile into full-image arrays.
 
-        For every name in `output_dict[band]` the tile array
-        `tile.data2D[band][name]` is placed in the full-image array at
-        the pixel position of the tile centre. With `combine_func=None`
-        the tile values are added to the existing ones
-        (`astropy.nddata.utils.add_array`); otherwise the overlapping
-        region is replaced by `combine_func(large_region,
-        small_region)`. The arrays in `output_dict` are modified in
-        place.
+        For every key of `output_dict[band]`, the part of the tile
+        array that corresponds to the bounding box of the cell is
+        copied into the full-image array; the margin is discarded.
+        The boxes of neighbouring cells overlap, so some pixels are
+        written by more than one tile: this is harmless only if the
+        tiles hold the same values there, as is the case for an array
+        smoothed with a margin at least as wide as the kernel. The
+        results of the tiles are never combined: what cannot be
+        written this way (the segments of the sources) is assigned to
+        one cell instead, see `detect_in_cells`.
 
         Parameters
         ----------
         tile
-            The tile holding the arrays to paste. Its `index` selects
-            the tile centre.
+            The tile, as returned by `get_tile_data`.
         band
-            The band whose arrays are pasted and whose WCS converts the
-            tile centre to pixels.
+            The band to write.
         output_dict
-            The full-image arrays as `output_dict[band][name]`. Every
-            name must also be present in `tile.data2D[band]`.
-        combine_func : callable, optional
-            The function combining the existing and the tile values
-            where they overlap. If None the values are summed.
+            The full-image arrays, as `output_dict[band][key]`. They
+            are modified in place.
         """
-        
-        # warnings.warn("The mosaic should have the same shape as the tile")
-        
-        large_wcs = self.wcs_dict[band]
+        iy0, iy1, ix0, ix1 = tile.inner_box[band]
+        oy0, _, ox0, _ = tile.outer_box[band]
 
         for key in output_dict[band].keys():
-            
-            position = self.centres[tile.index].to_pixel(large_wcs)[::-1] 
-            # The [::-1] swaps the (x, y) pixel position into the
-            # (y, x) order required by `add_array`.
+            small = tile.data2D[band][key]
 
-            large_data = output_dict[band][key]
-            small_data = tile.data2D[band][key]
-
-            # Disabled: mask the pixels of the tile that fall outside
-            # the intersection of the footprints.
-            # Create a mask for the small_data array
-            # small_wcs = tile.reg[band][key]
-            # ny, nx = small_data.shape
-            # y, x = np.mgrid[:ny, :nx]
-            # ra, dec = small_wcs.wcs_pix2world(x, y, 0)
-            # mask = np.array([self.wcs_intersection.contains(sh.Point(r, d)) for r, d in zip(ra.flat, dec.flat)])
-            # mask = mask.reshape(small_data.shape)
-
-            # # Set pixels outside the intersection to 0
-            # small_data[~mask] = 0
-
-            if combine_func is None:
-                add_array(large_data, small_data, position)
-            else:
-                _add_array_func(large_data, small_data, position, combine_func)
+            output_dict[band][key][iy0:iy1, ix0:ix1] = small[iy0 - oy0:iy1 - oy0, ix0 - ox0:ix1 - ox0]
 
     def plot_tiles(self, figsize: Tuple[int, int] = (10, 10)):
         """
-        Plot the tiles over the common footprint in a WCS projection.
-
-        The intersection of the band footprints and the footprint of
-        every tile are drawn as filled polygons, and the index of each
-        tile is written at its centre. The WCS of the first band of
-        `wcs_dict` is used for the projection.
+        Plot the footprints of the bands and of the cells.
 
         Parameters
         ----------
         figsize
-            The figure size `(width, height)` in inches.
+            The size of the figure in inches.
 
         Returns
         -------
         fig : matplotlib.figure.Figure
             The figure.
-        ax : astropy.visualization.wcsaxes.WCSAxes
-            The axes with the plot.
+        ax : matplotlib.axes.Axes
+            The axes, in (RA, Dec) degrees with RA increasing to the
+            left.
         """
+        import matplotlib.pyplot as plt
+        from shapely.plotting import plot_polygon
 
-        band = list(self.wcs_dict.keys())[0]
+        fig, ax = plt.subplots(figsize=figsize)
 
-        fig, ax = plt.subplots(figsize=figsize, subplot_kw={'projection': self.wcs_dict[band]})
-
-        plot_polygon(self.wcs_intersection, ax=ax, fc='C0', ec='k', alpha=0.75, add_points=False, transform=ax.get_transform('world'))
+        for i, band in enumerate(self.bands):
+            footprint = sh.Polygon(self.wcs_dict[band].calc_footprint())
+            plot_polygon(footprint, ax=ax, add_points=False, facecolor='none', edgecolor=f'C{i}', lw=2, label=band)
 
         for polygon in self.polygons:
-            plot_polygon(polygon, ax=ax, fc='C1', ec='k', alpha=0.25, add_points=False, transform=ax.get_transform('world'))
+            plot_polygon(polygon, ax=ax, add_points=False, facecolor='none', edgecolor='k', lw=0.5)
 
-        ra_list = [centre.ra.deg for centre in self.centres]
-        dec_list = [centre.dec.deg for centre in self.centres]
-
-        for i, (ra, dec) in enumerate(zip(ra_list, dec_list)):
-            ax.text(ra, dec, str(i), color='C1', fontsize=10, transform=ax.get_transform('world'))
-
-        ax.set_aspect('equal')
+        ax.invert_xaxis()
+        ax.set_xlabel('RA [deg]')
+        ax.set_ylabel('Dec [deg]')
+        ax.legend()
 
         return fig, ax
 
     def load_tile(
             self,
-            tiling_table: pd.DataFrame, 
+            tiling_table: pd.DataFrame,
             index: int,
             loader: Callable[[str, Dict[str, Union[str, int, Tuple[int, int]]]], BaseTile]
-        ): 
+        ):
         """
         Load a stored tile through a user-provided loader.
 
@@ -830,7 +731,6 @@ class Tiling:
         BaseTile
             The object returned by `loader`.
         """
-
         tile_properties = tiling_table.loc[tiling_table["index"] == index].to_dict()
 
         return loader(f"{index}.pkl", tile_properties)
@@ -844,10 +744,7 @@ class Tiling:
         filename
             The output path without the `.pkl` extension.
         """
-
-        file_path = path.join(filename + '.pkl')
-
-        with open(file_path, 'wb') as f:
+        with open(path.join(filename + '.pkl'), 'wb') as f:
             pickle.dump(self, f)
 
     @classmethod
@@ -865,152 +762,68 @@ class Tiling:
         Tiling
             The unpickled object.
         """
-
-        file_path = path.join(filename + '.pkl')
-
-        with open(file_path, 'rb') as f:
+        with open(path.join(filename + '.pkl'), 'rb') as f:
             return pickle.load(f)
 
 
-def guess_shape(
-        wcs: WCS, 
+def guess_order(
         area_target: Quantity,
-        tolerance: float = 0.1, 
-        overlap: Quantity = 45 * u.arcsec,
-    ) -> Dict[str, Union[int, Quantity]]:
+        wcs: Optional[WCS] = None,
+        shape: Optional[Tuple[int, int]] = None,
+        max_order: int = 29,
+    ) -> Dict[str, Union[int, float, Quantity]]:
     """
-    Find a tile size and grid layout matching a target tile area.
+    Find the HEALPix order whose cells match a target tile area.
 
-    The footprint of the image is taken from its WCS and its extent in
-    right ascension and declination is computed (the RA extent handles
-    the wrap at 360 deg by excluding the largest gap between corners; no
-    `cos(Dec)` factor is applied). The image is then split in `nx` by
-    `ny` tiles overlapping by `overlap`, with tile sides
-
-        w = (ra_span + (nx - 1) * overlap) / nx
-        h = (dec_span + (ny - 1) * overlap) / ny
-
-    so that the tiles exactly cover the two extents.
-
-    The total number of tiles `N = nx * ny` is increased from the
-    minimum allowed by the upper area limit. For every `N`, all the
-    factorisations are tried and those with a tile area strictly inside
-    `area_target * (1 -/+ tolerance)` are kept. The search stops at the
-    first `N` with at least one valid layout, and among those the one
-    with the aspect ratio closest to 1 is returned (ties are broken by
-    the smallest logarithmic distance of the area from the geometric
-    centre of the allowed interval).
+    The cells of order `k` all have the same area,
+    `4 pi / (12 * 4^k)` steradians, so the area of a tile cannot be
+    tuned continuously: each order divides it by four. The order
+    returned is the one whose cell area is closest to `area_target`
+    in logarithm, so the area is within a factor of two of the
+    target.
 
     Parameters
     ----------
-    wcs
-        The WCS of the full image.
     area_target
         The desired tile area, as an angular area quantity.
-    tolerance
-        The allowed fractional deviation of the tile area from
-        `area_target`.
-    overlap
-        The overlap between neighbouring tiles, as an angular quantity.
+    wcs
+        The WCS of the full image. If given together with `shape`,
+        the number of cells needed to cover the image is estimated.
+    shape
+        The shape `(n_y, n_x)` of the full image.
+    max_order
+        The largest order considered.
 
     Returns
     -------
     dict
-        The chosen layout: `nx` and `ny` (number of tiles along RA and
-        Dec), `w` and `h` (tile sides along RA and Dec, in arcmin), `A`
-        (tile area in arcmin^2), `ar` (aspect ratio, >= 1), `area_err`
-        (logarithmic area error) and `N` (total number of tiles).
-
-    Raises
-    ------
-    ValueError
-        If the RA or Dec extent is not larger than the overlap.
-    RuntimeError
-        If no layout with a tile area in the allowed interval is found.
+        The chosen layout: `order`, `side` (the square root of the
+        cell area, in arcmin), `A` (the cell area in arcmin^2),
+        `area_err` (the logarithmic distance of the area from the
+        target) and, if `wcs` and `shape` are given, `N` (the area of
+        the image over that of a cell, rounded up; the number of
+        tiles made by `Tiling.make_tiles` is somewhat larger, since
+        the cells cut by the border of the image are tiles too).
     """
+    target = area_target.to_value(u.arcmin**2)
 
-    footprint = wcs.calc_footprint()
+    orders = np.arange(0, max_order + 1)
+    areas = (4 * np.pi * u.sr).to_value(u.arcmin**2) / (12.0 * 4.0**orders)
 
+    errors = np.abs(np.log(areas / target))
+    best_index = int(np.argmin(errors))
 
+    best = {
+        'order': int(orders[best_index]),
+        'side': np.sqrt(areas[best_index]) * u.arcmin,
+        'A': areas[best_index] * u.arcmin**2,
+        'area_err': float(errors[best_index]),
+    }
 
-    # Extent of the footprint: the RA span is 360 deg minus the
-    # largest gap between sorted corners, to handle the RA wrap.
-    ra = np.mod(footprint[:, 0], 360.0)
-    dec = footprint[:, 1]
+    if wcs is not None and shape is not None:
+        scales = [scale.to_value(u.arcmin) for scale in wcs.proj_plane_pixel_scales()]
+        image_area = shape[0] * shape[1] * scales[0] * scales[1]
 
-    dec_span = (dec.max() - dec.min()) * u.deg
-
-    ra_sorted = np.sort(ra)
-    gaps = np.diff(np.r_[ra_sorted, ra_sorted[0] + 360.0])
-    max_gap = gaps.max()
-    ra_span = (360.0 - max_gap) * u.deg
-
-        #dec_mean = np.deg2rad(dec.mean())
-        #ra_width_true = (ra_span.to_value(u.deg) * np.cos(dec_mean)) * u.deg
-
-    ra_span = ra_span.to(u.arcmin)
-    dec_span = dec_span.to(u.arcmin)
-    o = overlap.to(u.arcmin)
-
-    A_min = (1 - tolerance) * area_target
-    A_max = (1 + tolerance) * area_target
-
-    A_min = A_min.to(u.arcmin*u.arcmin)
-    A_max = A_max.to(u.arcmin*u.arcmin)
-
-    A_tot = (ra_span * dec_span).to(u.arcmin*u.arcmin)
-
-    if ra_span <= o or dec_span <= o:
-        raise ValueError("The span of the footprint is too small compared to the overlap.")
-
-    # Smallest and largest number of tiles to try. The extra 200 is
-    # a safety margin on the upper end of the search.
-    N0 = max(1, int(np.ceil((A_tot/A_max).to_value(1))))
-
-    Nmax = max(N0, int(np.ceil((A_tot/A_min).to_value(1))) + 200)
-
-    best = None
-    for N in range(N0, Nmax+1):
-        candidates = []
-
-        for nx in range(1, N+1):
-            if N % nx != 0:
-                continue
-            ny = N // nx
-
-            # Tile sides such that nx (ny) tiles overlapping by `o`
-            # cover the RA (Dec) span exactly.
-            w = (ra_span + (nx-1)*o)/nx
-            h = (dec_span + (ny-1)*o)/ny
-
-            if w <= o or h <= o:
-                continue
-
-            A = (w * h).to(u.arcmin * u.arcmin)
-            if not (A > A_min and A < A_max):  
-                continue
-
-            # Aspect ratio (>= 1) and logarithmic distance of the
-            # area from the geometric centre of [A_min, A_max].
-            ar = max((w/h).to_value(1), (h/w).to_value(1)) 
-            A_center = (A_min*A_max)**0.5
-            area_err = abs(np.log((A/A_center).to_value(1)))  
-
-            candidates.append(dict(nx=nx, ny=ny, w=w, h=h, A=A, ar=ar, area_err=area_err))
-
-        if candidates:
-
-            # Prefer the squarest tile, then the best area match.
-            best = min(candidates, key=lambda d: (d['ar'], d['area_err']))
-            break
-
-    if best is None:
-        raise RuntimeError("No solution found in the area interval. Widen [A_min, A_max] or change the overlap.")
-    best['N'] = best['nx'] * best['ny']
+        best['N'] = int(np.ceil(image_area / areas[best_index]))
 
     return best
-
-        
-
-                    
-    
