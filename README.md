@@ -9,7 +9,9 @@ segments it, measures the detected sources and deblends them. Selected
 sources can then be modelled in 2D with AstroPhot and analysed with
 isophotes, curves of growth and 1D Sersic fits.
 
-This repository is under active development.
+This branch (`main`) holds version 0.1.0, the code presented in
+Borsato et al. 2026, A&A, 714, A223. The repository is under active
+development; see [Versions](#versions) for the newer releases.
 
 ## Processing flow
 
@@ -67,6 +69,26 @@ This repository is under active development.
 Not tracked: `dustmaps/` (SFD maps, 129 MB), `attila.zip` (old
 snapshot), `mtobjects/` (MTObjects comparison, not published yet),
 `archive/` (local copies of retired code) and `profiling/results/`.
+
+## Versions
+
+Every release is a tag of the repository, with a page under
+[Releases](https://github.com/EdoBorsato/ATTILA/releases) from which
+its source can be downloaded as an archive. Each version has its own
+README, with the installation and the examples that apply to it.
+
+| Version | Tag | Branch | Content |
+| --- | --- | --- | --- |
+| 0.2.1 | `v0.2.1` | `dev-0.2` | HEALPix tiling as the one tiling of the package, datasets, PSFs, projection of the footprints between pixel grids. [README](https://github.com/EdoBorsato/ATTILA/blob/v0.2.1/README.md) |
+| 0.2.0 | `v0.2.0` |  | HEALPix tiling and detection by cell ownership, next to the rectangular tiling of 0.1.0. |
+| 0.1.0 | `v0.1.0` | `main` | This version. |
+
+To install a newer version, clone its tag and follow the README of
+that clone, in an environment of its own:
+
+```bash
+git clone --branch v0.2.1 https://github.com/EdoBorsato/ATTILA.git ATTILA-0.2.1
+```
 
 ## Installation
 
