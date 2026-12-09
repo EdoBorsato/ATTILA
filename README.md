@@ -9,7 +9,9 @@ image, segments it, measures the detected sources and deblends them. Selected
 sources can then be modelled in 2D with AstroPhot and analysed with
 isophotes, curves of growth and 1D Sersic fits.
 
-This repository is under active development.
+This is the README of version 0.2.1. The repository is under active
+development; see [Versions](#versions) for the other releases and how
+to get each of them.
 
 ## Processing flow
 
@@ -97,10 +99,11 @@ snapshot), `mtobjects/` (MTObjects comparison, not published yet),
 
 ATTILA needs Python 3.10 or later; it is developed with Python 3.12.
 Install it in editable mode from a clone of the repository, so that
-the filter curves in `synphot_filters/` are found:
+the filter curves in `synphot_filters/` are found. The clone below is
+that of version 0.2.1:
 
 ```bash
-git clone https://github.com/EdoBorsato/ATTILA.git
+git clone --branch v0.2.1 https://github.com/EdoBorsato/ATTILA.git
 cd ATTILA
 
 # Optional: a dedicated environment.
@@ -138,6 +141,34 @@ Check the installation with:
 ```bash
 python -c "import attila; print(attila.__version__)"
 ```
+
+## Versions
+
+Every release is a tag of the repository, with a page under
+[Releases](https://github.com/EdoBorsato/ATTILA/releases) from which
+its source can be downloaded as an archive. Each version has its own
+README, with the installation and the examples that apply to it.
+
+| Version | Tag | Branch | Content |
+| --- | --- | --- | --- |
+| 0.2.1 | `v0.2.1` | `dev-0.2` | This version: HEALPix tiling as the one tiling of the package, datasets, PSFs, projection of the footprints between pixel grids. |
+| 0.2.0 | `v0.2.0` |  | HEALPix tiling and detection by cell ownership, next to the rectangular tiling of 0.1.0. |
+| 0.1.0 | `v0.1.0` | `main` | The code presented in Borsato et al. 2026, A&A, 714, A223. |
+
+To install another version, clone its tag and follow the README of
+that clone:
+
+```bash
+git clone --branch v0.1.0 https://github.com/EdoBorsato/ATTILA.git ATTILA-0.1.0
+cd ATTILA-0.1.0
+pip install -e .
+```
+
+Two versions cannot be installed in the same environment: use one
+environment per version. In an existing clone, `git checkout v0.1.0`
+(or `v0.2.1`) switches the code of an editable install to that
+version. `CHANGELOG.md` lists what changed between them; scripts
+written for 0.2.0 need the new names given there.
 
 ## Requirements
 

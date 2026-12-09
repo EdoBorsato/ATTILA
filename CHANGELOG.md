@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 (in development)
+## 0.2.1 (9 December 2026)
 
 Minor additions on the 0.2 line, on the way to 1.0.0.
 
